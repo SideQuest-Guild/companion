@@ -1,0 +1,343 @@
+//! Shared types: the parser's `Event`/`Base`/`Advanced`/`SpellInfo`, and the PullSummary v1 payload
+//! (`companion/../..` contract: `local://pull-review-contract.md`), serialized exactly per the shared contract.
+
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Unit flag bits (base 8 fields' `srcFlags`/`dstFlags`). See `docs/combat-log-format.md` (sylvanai, MIT) and
+/// the contract.
+pub mod flags {
+    pub const MINE: u32 = 0x1;
+    pub const PARTY: u32 = 0x2;
+    pub const RAID: u32 = 0x4;
+    pub const OUTSIDER: u32 = 0x8;
+    pub const FRIENDLY: u32 = 0x10;
+    pub const NEUTRAL: u32 = 0x20;
+    pub const HOSTILE: u32 = 0x40;
+    pub const TYPE_PLAYER: u32 = 0x400;
+    pub const TYPE_NPC: u32 = 0x800;
+    pub const TYPE_PET: u32 = 0x1000;
+    pub const TYPE_GUARDIAN: u32 = 0x2000;
+    /// Group membership (affiliation bits): never "any player" -- strangers nearby must not pollute stats.
+    pub const GROUP: u32 = MINE | PARTY | RAID;
+}
+
+pub fn is_group(unit_flags: u32) -> bool {
+    unit_flags & flags::GROUP != 0
+}
+
+pub fn is_hostile(unit_flags: u32) -> bool {
+    unit_flags & flags::HOSTILE != 0
+}
+
+pub fn is_pet_or_guardian(unit_flags: u32) -> bool {
+    unit_flags & (flags::TYPE_PET | flags::TYPE_GUARDIAN) != 0
+}
+
+pub fn is_player_type(unit_flags: u32) -> bool {
+    unit_flags & flags::TYPE_PLAYER != 0
+}
+
+/// The 8 base fields every `CLEU` (combat log event unfiltered) line carries.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Base {
+    pub src_guid: Option<String>,
+    pub src_name: Option<String>,
+    pub src_flags: u32,
+    pub src_raid_flags: u32,
+    pub dst_guid: Option<String>,
+    pub dst_name: Option<String>,
+    pub dst_flags: u32,
+    pub dst_raid_flags: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpellInfo {
+    pub id: u64,
+    pub name: String,
+    pub school: u32,
+}
+
+/// The 19-field "advanced combat logging" block. `info_guid`'s HP/position are described: the source for most
+/// events, the target for `SWING_DAMAGE_LANDED`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Advanced {
+    pub info_guid: Option<String>,
+    pub owner_guid: Option<String>,
+    pub cur_hp: i64,
+    pub max_hp: i64,
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub facing: f64,
+    /// Unit level for NPCs, item level for players (see `docs/combat-log-format.md`).
+    pub level: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    /// Local wall-clock timestamp, as written in the log (no timezone).
+    pub ts: NaiveDateTime,
+    pub kind: EventKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventKind {
+    Header {
+        version: u32,
+        build: Option<String>,
+        /// `ADVANCED_LOG_ENABLED` from the header: `false` means position/HP data is missing this session.
+        advanced: Option<bool>,
+    },
+    ZoneChange {
+        instance_id: Option<i64>,
+        zone_name: Option<String>,
+        difficulty_id: Option<i64>,
+    },
+    EncounterStart {
+        encounter_id: u64,
+        name: String,
+        difficulty: u32,
+        group_size: u32,
+        instance_id: u64,
+    },
+    EncounterEnd {
+        encounter_id: u64,
+        name: String,
+        difficulty: u32,
+        group_size: u32,
+        success: bool,
+        fight_time_ms: u64,
+    },
+    CombatantInfo {
+        guid: String,
+        spec: Option<u32>,
+        ilvl: Option<f64>,
+    },
+    UnitDied {
+        base: Base,
+    },
+    /// `SWING_DAMAGE`/`SWING_DAMAGE_LANDED`/`SPELL_DAMAGE`/`SPELL_PERIODIC_DAMAGE`/`RANGE_DAMAGE`/
+    /// `DAMAGE_SHIELD`/`ENVIRONMENTAL_DAMAGE`, already resolved to a synthetic "Melee" (id 1) or
+    /// environmental (id 0) spell where the raw event has none.
+    Damage {
+        base: Base,
+        spell: SpellInfo,
+        adv: Option<Advanced>,
+        amount: i64,
+        overkill: i64,
+        /// The raw event name, used to pair `SWING_DAMAGE`/`SWING_DAMAGE_LANDED` twins.
+        raw: &'static str,
+    },
+    Heal {
+        base: Base,
+        spell: SpellInfo,
+        adv: Option<Advanced>,
+        amount: i64,
+        overhealing: i64,
+    },
+    CastStart {
+        base: Base,
+        spell: SpellInfo,
+    },
+    CastSuccess {
+        base: Base,
+        spell: SpellInfo,
+        adv: Option<Advanced>,
+    },
+    Interrupt {
+        base: Base,
+        spell: SpellInfo,
+        extra_spell_id: u64,
+        extra_spell_name: String,
+    },
+    Dispel {
+        base: Base,
+        spell: SpellInfo,
+        extra_spell_id: u64,
+        extra_spell_name: String,
+    },
+    AuraApplied {
+        base: Base,
+        spell: SpellInfo,
+        aura_type: String,
+    },
+    AuraRemoved {
+        base: Base,
+        spell: SpellInfo,
+        aura_type: String,
+    },
+    /// Recognized but not relevant to PullSummary (e.g. `SPELL_CAST_FAILED`, `SPELL_ENERGIZE`, misses).
+    Ignored,
+}
+
+// ---------------------------------------------------------------------------------------------
+// PullSummary v1 (Companion -> API). Field names and shape mirror `local://pull-review-contract.md` exactly.
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PullSummary {
+    pub v: u32,
+    pub source: Source,
+    pub encounter: Encounter,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    pub boss_hp_pct_end: Option<f64>,
+    pub units: Vec<Unit>,
+    pub tracks: Tracks,
+    pub deaths: Vec<Death>,
+    pub damage_taken: Vec<DamageTaken>,
+    pub debuffs: Vec<DebuffUptime>,
+    pub enemy_casts: Vec<EnemyCast>,
+    pub interrupts: Vec<Interrupt>,
+    pub dispels: Vec<Dispel>,
+    pub totals: Vec<UnitTotals>,
+    pub boss_hp: Vec<(u64, f64)>,
+    pub events_parsed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    pub companion_version: String,
+    pub log_file: String,
+    pub build: String,
+    pub logger: Logger,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Logger {
+    pub guid: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Encounter {
+    pub id: u64,
+    pub name: String,
+    pub difficulty: u32,
+    pub group_size: u32,
+    pub instance_id: u64,
+    pub zone: String,
+    pub success: bool,
+    pub fight_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitKind {
+    Player,
+    Pet,
+    Boss,
+    Npc,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Unit {
+    pub guid: String,
+    pub name: String,
+    pub kind: UnitKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ilvl: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_hp: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub npc_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tracks {
+    pub step_ms: u64,
+    pub units: std::collections::BTreeMap<String, Vec<(u64, f64, f64, f64)>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Death {
+    pub unit: usize,
+    pub t: u64,
+    pub x: f64,
+    pub y: f64,
+    pub killing_blow: KillingBlow,
+    pub recap: Vec<RecapRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KillingBlow {
+    pub source: usize,
+    pub spell_id: u64,
+    pub spell: String,
+    pub amount: i64,
+    pub overkill: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecapRow {
+    pub t: u64,
+    pub kind: String,
+    pub source: usize,
+    pub spell_id: u64,
+    pub spell: String,
+    pub amount: i64,
+    pub hp_pct: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DamageTaken {
+    pub unit: usize,
+    pub spell_id: u64,
+    pub spell: String,
+    pub source_npc_id: Option<u64>,
+    pub hits: u32,
+    pub amount: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DebuffUptime {
+    pub unit: usize,
+    pub spell_id: u64,
+    pub spell: String,
+    pub count: u32,
+    pub uptime_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnemyCast {
+    pub t: u64,
+    pub source: usize,
+    pub event: String,
+    pub spell_id: u64,
+    pub spell: String,
+    pub target: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Interrupt {
+    pub t: u64,
+    pub source: usize,
+    pub target: usize,
+    pub spell_id: u64,
+    pub spell: String,
+    pub extra_spell_id: u64,
+    pub extra_spell: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dispel {
+    pub t: u64,
+    pub source: usize,
+    pub target: usize,
+    pub spell_id: u64,
+    pub spell: String,
+    pub extra_spell_id: u64,
+    pub extra_spell: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnitTotals {
+    pub unit: usize,
+    pub damage_done: i64,
+    pub healing_done: i64,
+    pub overhealing: i64,
+    pub damage_taken: i64,
+}

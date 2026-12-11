@@ -91,6 +91,27 @@ Officers also get:
   restart so it notices the new `SideQuest_Inbox` folder; after that, `/reload` is all it takes. Nobody has to
   copy and paste an import string by hand.
 
+## After-pull review
+
+Seconds after a boss pull ends (a wipe or a kill), the companion uploads a short summary for
+[sidequest-guild.com](https://sidequest-guild.com) to turn into a 2D position replay, who died to what, avoidable
+damage, a boss timeline and AI coaching notes. **Overview** shows whether your combat log was found and is being
+watched, and a link to your last pull's review the moment it's ready.
+
+**What's uploaded:** only a summary built from the fight between `ENCOUNTER_START` and `ENCOUNTER_END` --
+positions, health, deaths, damage taken, debuffs, enemy casts, interrupts and dispels -- never the raw combat log
+file, and never anything from outside a boss pull (trash, downtime between pulls, or your General chat). Turn it
+off any time with **Upload boss pulls for review** in Settings → Sync (on by default); switch on **Notify when a
+pull review is ready** there too if you'd like a desktop notification with the link.
+
+**Turning on Advanced Combat Logging:** the review needs positions and health, which only Advanced Combat Logging
+records. Type `/combatlog` in game, or turn it on for good under **Options → Network → Advanced Combat Logging**.
+If it's off, Overview says so next to the pull review chamber.
+
+**Privacy:** the summary only reports your raid group (never nearby strangers), and only group members' deaths,
+damage taken and debuffs are broken out by name. It's uploaded with your sync token like everything else the
+companion sends, so the site can tell which guild it belongs to; nobody outside your guild can see it.
+
 ## Settings and logs
 
 | What | macOS | Windows | Linux |

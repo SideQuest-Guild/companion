@@ -9,15 +9,18 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::{mpsc, watch};
 
 use crate::api::{self, ApiError};
+use crate::combatlog::watcher::{self, WatcherConfig, WatcherEvent};
 use crate::engine::Repaint;
 use crate::release::{self, VersionStatus};
 use crate::state::{
-    Account, AccountState, Command, ConnectionState, Drive, DriveLeader, DriveRecruitRow,
-    EventsState, GuildData, HistoryEntry, HistoryKind, InstalledAddon, LoginState, Member,
-    NewsItem, Notice, NoticeLevel, Outcome, ReminderScope, RosterCharacter, RosterMember, Settings,
-    SiteEvent, Snapshot, Standings, StandingsRow, SyncPhase, SyncStatus, TokenState, WowInstall,
+    Account, AccountState, CombatLogStatus, Command, ConnectionState, Drive, DriveLeader,
+    DriveRecruitRow, EventsState, GuildData, HistoryEntry, HistoryKind, InstalledAddon,
+    LastPullUpload, LoginState, Member, NewsItem, Notice, NoticeLevel, Outcome, ReminderScope,
+    RosterCharacter, RosterMember, Settings, SiteEvent, Snapshot, Standings, StandingsRow,
+    SyncPhase, SyncStatus, TokenState, WowInstall,
 };
 use crate::ui::format::ago;
 use crate::{addon_install, config, history, notifications, reminders, secrets, self_update, wow};
@@ -70,6 +73,13 @@ pub async fn run(
         Engine::new(state, repaint, settings, history, sync_state, token, calendar_url);
     engine.bootstrap().await;
 
+    let (combatlog_events_tx, mut combatlog_events_rx) = mpsc::unbounded_channel();
+    tokio::spawn(watcher::run(
+        engine.client.clone(),
+        engine.combatlog_config_tx.subscribe(),
+        combatlog_events_tx,
+    ));
+
     let mut rescan_interval = tokio::time::interval(RESCAN_INTERVAL);
     let mut addon_release_interval = tokio::time::interval(ADDON_RELEASE_INTERVAL_WOW);
     let mut app_update_interval = tokio::time::interval(APP_UPDATE_INTERVAL);
@@ -80,7 +90,6 @@ pub async fn run(
     let mut guild_data_interval = tokio::time::interval(GUILD_DATA_INTERVAL);
     let mut notice_sweep_interval = tokio::time::interval(NOTICE_SWEEP_INTERVAL);
     let mut fs_debounce_until: Option<tokio::time::Instant> = None;
-
     loop {
         tokio::select! {
             cmd = rx.recv() => {
@@ -113,6 +122,9 @@ pub async fn run(
                 if engine.wow_running { engine.stage_all_flavors().await; }
             }
             _ = notice_sweep_interval.tick() => { engine.sweep_notices(); }
+            Some(event) = combatlog_events_rx.recv() => {
+                engine.handle_combatlog_event(event);
+            }
             () = sleep_until_optional(engine.login_poll.as_ref().map(|p| p.next_poll_at)) => {
                 engine.poll_login().await;
             }
@@ -205,6 +217,11 @@ struct Engine {
     login_poll: Option<LoginPoll>,
     /// When to next check (or re-check) the saved token against `/me`.
     next_account_check: Option<tokio::time::Instant>,
+
+    /// Pushes config to the combat log watcher task whenever settings or the token change.
+    combatlog_config_tx: watch::Sender<WatcherConfig>,
+    combat_log: CombatLogStatus,
+    last_pull: Option<LastPullUpload>,
 }
 
 impl Engine {
@@ -221,6 +238,15 @@ impl Engine {
             tracing::error!("falling back to a minimal HTTP client: {err:#}");
             reqwest::Client::new()
         });
+        let combatlog_config_tx = watch::channel(WatcherConfig {
+            enabled: settings.upload_pulls,
+            site_url: settings.site_url.clone(),
+            token: token.clone(),
+            wow_roots: settings.wow_roots.clone(),
+            auto_detect: settings.auto_detect,
+            notify_on_pull_upload: settings.notify_on_pull_upload,
+        })
+        .0;
         Self {
             state,
             repaint,
@@ -254,6 +280,9 @@ impl Engine {
             login: LoginState::Idle,
             login_poll: None,
             next_account_check: None,
+            combatlog_config_tx,
+            combat_log: CombatLogStatus::default(),
+            last_pull: None,
         }
     }
 
@@ -346,6 +375,7 @@ impl Engine {
             || new_settings.disabled_accounts != self.settings.disabled_accounts;
         let launch_changed = new_settings.launch_at_login != self.settings.launch_at_login;
         self.settings = new_settings;
+        self.publish_combatlog_config();
         if let Err(err) = config::save_settings(&self.settings) {
             self.push_notice(NoticeLevel::Error, format!("Could not save settings: {err:#}"));
         }
@@ -376,6 +406,7 @@ impl Engine {
             return;
         }
         self.token = Some(token);
+        self.publish_combatlog_config();
         self.backoff.clear();
         self.account = AccountState::Checking;
         self.connection = ConnectionState::Checking;
@@ -482,6 +513,7 @@ impl Engine {
             );
         }
         self.token = None;
+        self.publish_combatlog_config();
         self.backoff.clear();
     }
 
@@ -1499,6 +1531,35 @@ impl Engine {
         self.sync.last_attempt = Some(Utc::now());
     }
 
+    /// Builds the combat log watcher's config from current settings/token and pushes it if changed; called
+    /// whenever either changes (the watcher runs independently and only re-reads this via the channel).
+    fn publish_combatlog_config(&self) {
+        let cfg = WatcherConfig {
+            enabled: self.settings.upload_pulls,
+            site_url: self.settings.site_url.clone(),
+            token: self.token.clone(),
+            wow_roots: self.settings.wow_roots.clone(),
+            auto_detect: self.settings.auto_detect,
+            notify_on_pull_upload: self.settings.notify_on_pull_upload,
+        };
+        self.combatlog_config_tx.send_if_modified(|current| {
+            if *current == cfg {
+                false
+            } else {
+                *current = cfg.clone();
+                true
+            }
+        });
+    }
+
+    fn handle_combatlog_event(&mut self, event: WatcherEvent) {
+        match event {
+            WatcherEvent::CombatLog(status) => self.combat_log = status,
+            WatcherEvent::PullUploaded(pull) => self.last_pull = Some(pull),
+        }
+        self.publish();
+    }
+
     fn publish(&self) {
         let snapshot = Snapshot {
             settings: self.settings.clone(),
@@ -1522,6 +1583,8 @@ impl Engine {
             wow_running: self.wow_running,
             notices: self.notices.clone(),
             app_version: self.app_version.clone(),
+            combat_log: self.combat_log.clone(),
+            last_pull: self.last_pull.clone(),
         };
         match self.state.write() {
             Ok(mut guard) => *guard = snapshot,

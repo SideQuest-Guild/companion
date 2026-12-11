@@ -1,0 +1,274 @@
+//! Pull segmenter: turns a stream of parsed [`Event`]s into closed [`PullSummary`]s, one per
+//! `ENCOUNTER_START..END` (+ 2s log-time tail). A missing `ENCOUNTER_END` closes after 30s of log-time
+//! silence between events; a wall-clock watchdog also force-closes a pull if the file stops flushing
+//! entirely, so log-time (which only advances on new events) never gets the chance to detect the gap.
+//!
+//! Mid-file `COMBAT_LOG_VERSION` headers (written at a `/reload`, with older-stamped events flushed right
+//! after) never close or extend anything by themselves: their own line's timestamp is not "the latest event
+//! stamp seen", so an encounter stays one segment across a reload (see `docs/combat-log-format.md`).
+
+use std::time::{Duration, Instant};
+
+use chrono::{Local, NaiveDateTime};
+
+use super::summary::PullBuilder;
+use super::types::{Event, EventKind, PullSummary};
+
+/// Log-time gap between consecutive events, with no `ENCOUNTER_END` seen, that abandons an open pull.
+const SILENCE: chrono::Duration = chrono::Duration::seconds(30);
+/// Extra tail kept after `ENCOUNTER_END` so a boss's killing blow / `UNIT_DIED` (which can land a few ms
+/// after END) stays in the segment.
+const END_TAIL: chrono::Duration = chrono::Duration::seconds(2);
+/// Wall-clock backstop: if nothing has been fed for this long while a pull is open, close it even though
+/// log-time (which only moves forward on new events) never saw the gap.
+const WATCHDOG_WALL_TIMEOUT: Duration = Duration::from_secs(35);
+/// Wall-clock approximation of the 2s log-time tail: if nothing new has been fed this long after a pull's
+/// `END` was seen, close it rather than waiting indefinitely for another line that may never come. Slightly
+/// above [`END_TAIL`] to give poll-interval slack.
+const TAIL_WALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct OpenEncounter {
+    builder: PullBuilder,
+    started_at_log: NaiveDateTime,
+    end_log_ts: Option<NaiveDateTime>,
+    success: Option<bool>,
+    fight_time_ms: Option<u64>,
+}
+
+pub struct Segmenter {
+    companion_version: String,
+    log_file: String,
+    tz: Local,
+    open: Option<OpenEncounter>,
+    zone: Option<String>,
+    build: Option<String>,
+    last_event_ts: Option<NaiveDateTime>,
+    last_wall: Instant,
+}
+
+impl Segmenter {
+    pub fn new(companion_version: impl Into<String>, log_file: impl Into<String>) -> Self {
+        Self {
+            companion_version: companion_version.into(),
+            log_file: log_file.into(),
+            tz: Local,
+            open: None,
+            zone: None,
+            build: None,
+            last_event_ts: None,
+            last_wall: Instant::now(),
+        }
+    }
+
+    /// Feed one parsed event, in file order. Returns every pull this event closed (normally 0 or 1; 2 only
+    /// when an `ENCOUNTER_START` arrives while a previous one is still open with no matching END, an
+    /// abandoned-pull edge case).
+    pub fn feed(&mut self, event: Event) -> Vec<PullSummary> {
+        let mut closed = Vec::new();
+
+        if let EventKind::Header { build, .. } = &event.kind {
+            if build.is_some() {
+                self.build = build.clone();
+            }
+            if let Some(open) = &mut self.open {
+                open.builder.set_build(build.clone());
+            }
+            return closed; // the header's own stamp never updates the idle clock (see module docs)
+        }
+
+        if let (Some(open), Some(last_ts)) = (&self.open, self.last_event_ts)
+            && open.end_log_ts.is_none()
+            && event.ts - last_ts >= SILENCE
+            && let Some(pull) = self.close_now(last_ts, false)
+        {
+            closed.push(pull);
+        }
+
+        self.last_event_ts = Some(event.ts);
+        self.last_wall = Instant::now();
+
+        match &event.kind {
+            EventKind::ZoneChange { zone_name, .. } => {
+                if zone_name.is_some() {
+                    self.zone = zone_name.clone();
+                }
+                if let Some(open) = &mut self.open {
+                    open.builder.set_zone_if_unset(self.zone.clone());
+                }
+            }
+            EventKind::EncounterStart {
+                encounter_id,
+                name,
+                difficulty,
+                group_size,
+                instance_id,
+            } => {
+                if self.open.is_some()
+                    && let Some(pull) = self.close_now(event.ts, false)
+                {
+                    closed.push(pull);
+                }
+                let mut builder = PullBuilder::new(
+                    self.companion_version.clone(),
+                    self.log_file.clone(),
+                    self.zone.clone(),
+                    event.ts,
+                    super::summary::EncounterInfo {
+                        id: *encounter_id,
+                        name: name.clone(),
+                        difficulty: *difficulty,
+                        group_size: *group_size,
+                        instance_id: *instance_id,
+                    },
+                );
+                builder.set_build(self.build.clone());
+                self.open = Some(OpenEncounter {
+                    builder,
+                    started_at_log: event.ts,
+                    end_log_ts: None,
+                    success: None,
+                    fight_time_ms: None,
+                });
+                return closed; // nothing to feed a brand new encounter with this same event
+            }
+            _ => {}
+        }
+
+        let Some(open) = &mut self.open else { return closed };
+
+        let in_window = match open.end_log_ts {
+            Some(end_ts) => event.ts <= end_ts + END_TAIL,
+            None => true,
+        };
+        if in_window && !matches!(event.kind, EventKind::ZoneChange { .. }) {
+            open.builder.on_event(&event);
+        }
+
+        if let EventKind::EncounterEnd { success, fight_time_ms, .. } = &event.kind {
+            open.end_log_ts = Some(event.ts);
+            open.success = Some(*success);
+            open.fight_time_ms = Some(*fight_time_ms);
+        }
+
+        if let Some(end_ts) = open.end_log_ts
+            && event.ts >= end_ts + END_TAIL
+            && let Some(pull) = self.close_now(event.ts, true)
+        {
+            closed.push(pull);
+        }
+
+        closed
+    }
+
+    /// Call periodically (e.g. every tailer poll) even with no new lines, so (a) a pull whose `END` already
+    /// passed its 2s tail still closes promptly when the log goes quiet right after, and (b) a log that
+    /// stops flushing entirely with no `END` still closes an abandoned pull.
+    pub fn tick(&mut self, wall_now: Instant) -> Option<PullSummary> {
+        let open = self.open.as_ref()?;
+        let since_last_event = wall_now.duration_since(self.last_wall);
+        if open.end_log_ts.is_some() && since_last_event >= TAIL_WALL_TIMEOUT {
+            let end_ts = self.last_event_ts?;
+            return self.close_now(end_ts, true);
+        }
+        if since_last_event >= WATCHDOG_WALL_TIMEOUT {
+            let end_ts = self.last_event_ts?;
+            return self.close_now(end_ts, false);
+        }
+        None
+    }
+
+    /// Close the open pull (if any) as of `end_ts`. `from_end_marker` picks whether `success`/`fight_ms`
+    /// come from the `ENCOUNTER_END` already recorded, or are inferred from the silence/watchdog cutoff.
+    fn close_now(&mut self, end_ts: NaiveDateTime, from_end_marker: bool) -> Option<PullSummary> {
+        let open = self.open.take()?;
+        let (success, fight_ms) = if from_end_marker {
+            (open.success.unwrap_or(false), open.fight_time_ms.unwrap_or(0))
+        } else {
+            let ms = (end_ts - open.started_at_log).num_milliseconds().max(0) as u64;
+            (false, ms)
+        };
+        Some(open.builder.finish(&self.tz, success, fight_ms, end_ts))
+    }
+
+    /// Flush any still-open pull (e.g. at shutdown), closed as an unknown-success abandonment.
+    pub fn flush(&mut self) -> Option<PullSummary> {
+        let end_ts = self.last_event_ts?;
+        self.close_now(end_ts, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::combatlog::parser::{self, LineResult};
+
+    fn ev(line: &str) -> Event {
+        match parser::parse_line(line) {
+            LineResult::Event(e) => e,
+            other => panic!("expected event for {line:?}, got {other:?}"),
+        }
+    }
+
+    fn start(name: &str, ts: &str) -> Event {
+        ev(&format!(r#"{ts}  ENCOUNTER_START,1,"{name}",1,5,33"#))
+    }
+
+    fn end(name: &str, ts: &str, success: bool, fight_ms: u64) -> Event {
+        ev(&format!(r#"{ts}  ENCOUNTER_END,1,"{name}",1,5,{},{fight_ms}"#, i32::from(success)))
+    }
+
+    #[test]
+    fn closes_on_end_plus_tail() {
+        let mut seg = Segmenter::new("0.9.0", "WoWCombatLog-test.txt");
+        assert!(seg.feed(start("Boss", "11/16/2026 23:00:00.0000")).is_empty());
+        assert!(seg.feed(end("Boss", "11/16/2026 23:00:10.0000", true, 10000)).is_empty());
+        // within the 2s tail: stays open
+        assert!(seg.feed(ev(r#"11/16/2026 23:00:11.5000  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,Creature-0-1-1-1-999-00000001,"Boss",0x40a8,0x80000000,0"#)).is_empty());
+        let closed = seg.feed(ev("11/16/2026 23:00:12.5000  ZONE_CHANGE,0,\"Nowhere\",0"));
+        assert_eq!(closed.len(), 1);
+        assert!(closed[0].encounter.success);
+        assert_eq!(closed[0].encounter.fight_ms, 10000);
+    }
+
+    #[test]
+    fn missing_end_closes_after_30s_silence() {
+        let mut seg = Segmenter::new("0.9.0", "WoWCombatLog-test.txt");
+        assert!(seg.feed(start("Boss", "11/16/2026 23:00:00.0000")).is_empty());
+        assert!(seg.feed(ev("11/16/2026 23:00:05.0000  ZONE_CHANGE,0,\"Nowhere\",0")).is_empty());
+        // 40s gap with no END: silence timeout should close it, success = false
+        let closed = seg.feed(ev("11/16/2026 23:00:45.0000  ZONE_CHANGE,0,\"Nowhere\",0"));
+        assert_eq!(closed.len(), 1);
+        assert!(!closed[0].encounter.success);
+    }
+
+    #[test]
+    fn watchdog_closes_when_file_stops_flushing() {
+        let mut seg = Segmenter::new("0.9.0", "WoWCombatLog-test.txt");
+        assert!(seg.feed(start("Boss", "11/16/2026 23:00:00.0000")).is_empty());
+        // no new lines ever arrive again; a long wall-clock gap must still close it.
+        let far_future = Instant::now() + Duration::from_secs(40);
+        let closed = seg.tick(far_future);
+        assert!(closed.is_some());
+        assert!(!closed.unwrap().encounter.success);
+    }
+
+    #[test]
+    fn reload_header_with_jumped_timestamp_does_not_close_the_segment() {
+        let mut seg = Segmenter::new("0.9.0", "WoWCombatLog-test.txt");
+        assert!(seg.feed(start("Boss", "11/16/2026 23:00:00.0000")).is_empty());
+        assert!(seg.feed(ev("11/16/2026 23:00:05.0000  ZONE_CHANGE,0,\"Nowhere\",0")).is_empty());
+        // A reload header stamped far ahead (current wall time), per the verified doc, must not trip the
+        // 30s silence check; events keep flushing with their real (older) stamps right after.
+        assert!(seg.feed(ev(
+            "11/16/2026 23:10:56.0000  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,1.60.1,PROJECT_ID,18",
+        )).is_empty());
+        assert!(seg.feed(ev("11/16/2026 23:00:06.0000  ZONE_CHANGE,0,\"Nowhere\",0")).is_empty());
+        assert!(seg.feed(end("Boss", "11/16/2026 23:00:10.0000", true, 10000)).is_empty());
+        // Nothing else arrives in the log after END; the wall-clock tail timeout closes it.
+        let closed = seg.tick(Instant::now() + Duration::from_secs(4));
+        assert!(closed.is_some());
+        let closed = closed.unwrap();
+        assert_eq!(closed.encounter.fight_ms, 10000);
+        assert!(closed.encounter.success);
+    }
+}

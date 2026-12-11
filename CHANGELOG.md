@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- After-pull review: seconds after a boss wipe or kill, the companion uploads a summary of the fight (positions,
+  deaths, damage taken, debuffs, enemy casts) for sidequest-guild.com to turn into a replay and coaching notes.
+  Overview shows whether your combat log is found and watched, and a link to your last pull's review. Off with
+  Settings → Sync → "Upload boss pulls for review".
+
 ## v0.9.0 (2026-11-13)
 
 ### New

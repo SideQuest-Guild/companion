@@ -259,6 +259,14 @@ pub fn snapshot() -> Snapshot {
         wow_running: false,
         notices: Vec::new(),
         app_version: "0.1.0-demo".into(),
+        combat_log: CombatLogStatus::Watching { log_file: "WoWCombatLog-121126_201500.txt".into() },
+        last_pull: Some(LastPullUpload {
+            success: false,
+            encounter_name: "Ancient of Decay".into(),
+            boss_hp_pct_end: Some(421),
+            uploaded_at: now - Duration::minutes(6),
+            url: "https://sidequest-guild.com/pulls/pull/?id=demo".into(),
+        }),
     }
 }
 

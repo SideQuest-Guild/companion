@@ -53,6 +53,11 @@ pub struct Settings {
     pub ui_scale: f32,
     /// Switch rooms without the painting crossfade/push-in. The UI also honours the OS "reduce motion" setting.
     pub reduce_motion: bool,
+    /// Upload boss pulls (ENCOUNTER_START..END) for after-pull review as soon as they close. Only a
+    /// summarized `PullSummary`; the raw log never leaves the machine.
+    pub upload_pulls: bool,
+    /// Show a desktop notification with the review link when a pull finishes uploading.
+    pub notify_on_pull_upload: bool,
 }
 
 impl Default for Settings {
@@ -77,6 +82,8 @@ impl Default for Settings {
             disabled_accounts: Vec::new(),
             ui_scale: 1.0,
             reduce_motion: false,
+            upload_pulls: true,
+            notify_on_pull_upload: false,
         }
     }
 }
@@ -142,6 +149,35 @@ pub struct Snapshot {
     /// Short-lived messages for the UI's toast area; the engine drops them after a few seconds.
     pub notices: Vec<Notice>,
     pub app_version: String,
+    /// After-pull review: whether the companion found WoW's combat log and is watching it.
+    pub combat_log: CombatLogStatus,
+    /// The most recent pull uploaded for review, if any since this run started.
+    pub last_pull: Option<LastPullUpload>,
+}
+
+/// Whether the companion found an active Forever combat log, and whether Advanced Combat Logging is on
+/// (without it, position/HP data the review needs is missing).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CombatLogStatus {
+    #[default]
+    NotFound,
+    AdvancedLoggingOff {
+        log_file: String,
+    },
+    Watching {
+        log_file: String,
+    },
+}
+
+/// The last boss pull uploaded for after-pull review, shown on Overview with a link to open it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LastPullUpload {
+    pub success: bool,
+    pub encounter_name: String,
+    /// Tenths of a percent (421 = 42.1%); `None` on a kill or when unknown.
+    pub boss_hp_pct_end: Option<i32>,
+    pub uploaded_at: DateTime<Utc>,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

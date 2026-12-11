@@ -70,7 +70,14 @@ pub struct SyncState {
     /// Each version is installed automatically at most once: if the relaunched app still finds itself older
     /// (a failed swap, a mislabelled release), it leaves the update to the Install button instead of looping.
     pub auto_update_attempted: Option<String>,
+    /// Pull uploads already accepted by the site, keyed by SHA-256 hex of the gzipped `PullSummary` body, so
+    /// a restart (or the tailer's startup scan-back) never re-uploads the same pull. Bounded so a long
+    /// career of raiding doesn't grow this file forever.
+    pub uploaded_pull_hashes: HashMap<String, DateTime<Utc>>,
 }
+
+/// Oldest entries are dropped past this count (kept well above what a single raid night could produce).
+const MAX_UPLOADED_PULL_HASHES: usize = 4000;
 
 impl SyncState {
     pub fn is_uploaded(&self, hash: &str) -> bool {
@@ -79,6 +86,20 @@ impl SyncState {
 
     pub fn mark_uploaded(&mut self, hash: &str, at: DateTime<Utc>) {
         self.uploaded_hashes.insert(hash.to_owned(), at);
+    }
+
+    pub fn is_pull_uploaded(&self, hash: &str) -> bool {
+        self.uploaded_pull_hashes.contains_key(hash)
+    }
+
+    pub fn mark_pull_uploaded(&mut self, hash: &str, at: DateTime<Utc>) {
+        self.uploaded_pull_hashes.insert(hash.to_owned(), at);
+        if self.uploaded_pull_hashes.len() > MAX_UPLOADED_PULL_HASHES
+            && let Some(oldest) =
+                self.uploaded_pull_hashes.iter().min_by_key(|(_, at)| **at).map(|(h, _)| h.clone())
+        {
+            self.uploaded_pull_hashes.remove(&oldest);
+        }
     }
 }
 

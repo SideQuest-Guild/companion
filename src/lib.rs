@@ -7,6 +7,7 @@
 pub mod addon_install;
 pub mod api;
 pub mod autostart;
+pub mod combatlog;
 pub mod config;
 pub mod engine;
 pub mod history;

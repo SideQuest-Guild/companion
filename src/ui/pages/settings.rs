@@ -430,6 +430,24 @@ impl SettingsPage {
                         this.draft.notify_on_error = *v;
                         this.mark_dirty(cx);
                     }),
+                ))
+                .child(labeled_switch(
+                    "upload-pulls",
+                    "Upload boss pulls for review",
+                    self.draft.upload_pulls,
+                    cx.listener(|this, v, _, cx| {
+                        this.draft.upload_pulls = *v;
+                        this.mark_dirty(cx);
+                    }),
+                ))
+                .child(labeled_switch(
+                    "notify-pull-upload",
+                    "Notify when a pull review is ready",
+                    self.draft.notify_on_pull_upload,
+                    cx.listener(|this, v, _, cx| {
+                        this.draft.notify_on_pull_upload = *v;
+                        this.mark_dirty(cx);
+                    }),
                 )),
         )
     }

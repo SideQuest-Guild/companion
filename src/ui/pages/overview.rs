@@ -9,8 +9,8 @@ use gpui_kit::{Div, IntoElement, ParentElement as _, Styled as _, div};
 use crate::engine::EngineHandle;
 use crate::release::{self, VersionStatus};
 use crate::state::{
-    Account, Command, Flavor, InstalledAddon, PendingCounts, ReleaseCheck, Snapshot, SyncPhase,
-    TokenState,
+    Account, CombatLogStatus, Command, Flavor, InstalledAddon, PendingCounts, ReleaseCheck,
+    Snapshot, SyncPhase, TokenState,
 };
 use crate::ui::addon_widgets;
 use crate::ui::format::{ago, clock, event_kind_label, until, weekday};
@@ -27,6 +27,7 @@ pub fn render(snapshot: &Snapshot, engine: &EngineHandle) -> impl IntoElement {
         .p_4()
         .child(sync_status_chamber(snapshot, engine))
         .child(accounts_chamber(snapshot))
+        .child(pull_review_chamber(snapshot))
         .child(
             div()
                 .flex()
@@ -137,6 +138,65 @@ fn accounts_chamber(snapshot: &Snapshot) -> Div {
         empty_state("No WoW accounts found yet.").into_any_element()
     };
     chamber_with("Accounts", div().flex().flex_col().gap_3().child(body))
+}
+
+fn pull_review_chamber(snapshot: &Snapshot) -> Div {
+    let (status_text, status_tone): (String, Tone) = match &snapshot.combat_log {
+        CombatLogStatus::NotFound => ("Combat log not found".to_owned(), Tone::Neutral),
+        CombatLogStatus::AdvancedLoggingOff { log_file } => {
+            (format!("Found {log_file}, but Advanced Combat Logging is off"), Tone::Warn)
+        }
+        CombatLogStatus::Watching { log_file } => (format!("Watching {log_file}"), Tone::Good),
+    };
+    let needs_acl = matches!(snapshot.combat_log, CombatLogStatus::AdvancedLoggingOff { .. });
+
+    let mut body = div().flex().flex_col().gap_3().child(
+        div().flex().items_center().justify_between().child(state_tag(&status_text, status_tone)),
+    );
+    if needs_acl {
+        body = body.child(
+            div()
+                .text_xs()
+                .text_color(palette::mist2())
+                .child("Type /combatlog in game, or turn on Advanced Combat Logging under Options \u{2192} Network \u{2192} Advanced Combat Logging, so pull reviews have positions and health."),
+        );
+    }
+
+    body = match &snapshot.last_pull {
+        Some(pull) => {
+            let outcome = if pull.success { "Kill" } else { "Wipe" };
+            let hp = pull.boss_hp_pct_end.map(|p| format!("{:.1}%", f64::from(p) / 10.0));
+            let meta = match hp {
+                Some(hp) if !pull.success => {
+                    format!("{outcome} \u{b7} {} \u{b7} {hp}", pull.encounter_name)
+                }
+                _ => format!("{outcome} \u{b7} {}", pull.encounter_name),
+            };
+            let url = pull.url.clone();
+            body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().text_color(palette::ink()).child(meta))
+                            .child(freshness_line(format!("Uploaded {}", ago(pull.uploaded_at)))),
+                    )
+                    .child(Button::new("open-last-pull").ghost().label("Open review").on_click(
+                        move |_, _, _| {
+                            let _ = open::that(&url);
+                        },
+                    )),
+            )
+        }
+        None => body.child(empty_state("No pull reviews uploaded yet this session.")),
+    };
+
+    chamber_with("After-Pull Review", body)
 }
 
 fn account_row(flavor: &Flavor, account: &Account, wow_running: bool) -> Div {

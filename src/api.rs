@@ -295,6 +295,40 @@ pub async fn revoke_me(client: &Client, site: &str, token: &str) -> Result<(), A
     })
 }
 
+fn pulls_url(site: &str) -> String {
+    format!("{}/api/pulls", site.trim_end_matches('/'))
+}
+
+/// `POST {site}/api/pulls`'s response: 201 for a new pull, 200 when the site already had one (dedupes by
+/// guild + encounter + start time within the window the contract describes).
+#[derive(Debug, Clone, Deserialize)]
+pub struct PullUploadResponse {
+    pub id: String,
+    pub url: String,
+    #[serde(default)]
+    pub duplicate: bool,
+}
+
+/// `POST {site}/api/pulls` with the gzip-compressed `PullSummary v1` body (`Content-Encoding: gzip`), bearer
+/// auth with the sync token. Errors map the same way as every other upload.
+pub async fn upload_pull(
+    client: &Client,
+    site: &str,
+    token: &str,
+    gzipped_body: Vec<u8>,
+) -> Result<PullUploadResponse, ApiError> {
+    let resp = client
+        .post(pulls_url(site))
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::CONTENT_ENCODING, "gzip")
+        .body(gzipped_body)
+        .send()
+        .await
+        .map_err(|err| map_send_error(site, err))?;
+    handle_response(site, resp).await
+}
+
 /// `GET {site}/api/epgp/standings` with the sync token (accepts session or sync token on the site).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -1021,5 +1055,65 @@ mod tests {
 
         let err = revoke_me(&client().unwrap(), &server.uri(), "sqs_bad").await.unwrap_err();
         assert!(matches!(err, ApiError::Unauthorized));
+    }
+
+    #[tokio::test]
+    async fn upload_pull_sends_gzip_body_and_bearer_auth() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/pulls"))
+            .and(header("authorization", "Bearer sqs_test"))
+            .and(header("content-encoding", "gzip"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": "abc123xyz789",
+                "url": "https://sidequest-guild.com/pulls/pull/?id=abc123xyz789",
+                "duplicate": false
+            })))
+            .mount(&server)
+            .await;
+
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        use std::io::Write as _;
+        encoder.write_all(br#"{"v":1}"#).unwrap();
+        let gzipped = encoder.finish().unwrap();
+
+        let result =
+            upload_pull(&client().unwrap(), &server.uri(), "sqs_test", gzipped).await.unwrap();
+        assert_eq!(result.id, "abc123xyz789");
+        assert!(!result.duplicate);
+        assert!(result.url.contains("abc123xyz789"));
+    }
+
+    #[tokio::test]
+    async fn upload_pull_duplicate_defaults_false_when_omitted() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "dup123",
+                "url": "https://sidequest-guild.com/pulls/pull/?id=dup123"
+            })))
+            .mount(&server)
+            .await;
+
+        let result = upload_pull(&client().unwrap(), &server.uri(), "sqs_test", b"x".to_vec())
+            .await
+            .unwrap();
+        assert!(!result.duplicate);
+    }
+
+    #[tokio::test]
+    async fn upload_pull_maps_500_to_server_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/pulls"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let err = upload_pull(&client().unwrap(), &server.uri(), "sqs_test", b"x".to_vec())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::Server(500, _)));
     }
 }

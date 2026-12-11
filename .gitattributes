@@ -1,0 +1,2 @@
+# Real WoW combat logs are CRLF; the fixtures must stay byte-for-byte so the parser's CRLF handling stays tested.
+tests/fixtures/combatlog/*.txt -text
