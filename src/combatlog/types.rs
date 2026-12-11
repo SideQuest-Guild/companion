@@ -68,6 +68,8 @@ pub struct Advanced {
     pub max_hp: i64,
     pub pos_x: f64,
     pub pos_y: f64,
+    /// The zone/floor id the position above is in (combat log's `uiMapID`; 0 if unparsed).
+    pub ui_map_id: u32,
     pub facing: f64,
     /// Unit level for NPCs, item level for players (see `docs/combat-log-format.md`).
     pub level: f64,
@@ -246,10 +248,13 @@ pub struct Unit {
     pub npc_id: Option<u64>,
 }
 
+/// One track sample: `[t, posX, posY, hp_pct, uiMapID]` (ms from START, world yards, percent, the map/floor id).
+pub type TrackRow = (u64, f64, f64, f64, u32);
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tracks {
     pub step_ms: u64,
-    pub units: std::collections::BTreeMap<String, Vec<(u64, f64, f64, f64)>>,
+    pub units: std::collections::BTreeMap<String, Vec<TrackRow>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

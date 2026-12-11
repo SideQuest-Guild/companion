@@ -331,6 +331,7 @@ fn parse_spell(tokens: &[String]) -> Option<(SpellInfo, &[String])> {
 const ADV_LEN: usize = 19;
 const ADV_POS_X: usize = 14;
 const ADV_POS_Y: usize = 15;
+const ADV_UI_MAP_ID: usize = 16;
 const ADV_FACING: usize = 17;
 const ADV_LEVEL: usize = 18;
 
@@ -351,6 +352,7 @@ fn try_adv(tokens: &[String]) -> Option<(Advanced, &[String])> {
         max_hp: int_field(&blk[3]).unwrap_or(0),
         pos_x: float_field(&blk[ADV_POS_X]).unwrap_or(0.0),
         pos_y: float_field(&blk[ADV_POS_Y]).unwrap_or(0.0),
+        ui_map_id: int_field(&blk[ADV_UI_MAP_ID]).unwrap_or(0).max(0) as u32,
         facing: float_field(&blk[ADV_FACING]).unwrap_or(0.0),
         level: float_field(&blk[ADV_LEVEL]).unwrap_or(0.0),
     };

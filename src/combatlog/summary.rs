@@ -9,8 +9,8 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use super::parser::{npc_id_from_guid, player_short_name};
 use super::types::{
     self, Advanced, Base, DamageTaken, Death, DebuffUptime, Dispel, Encounter, EnemyCast, Event,
-    EventKind, Interrupt, KillingBlow, Logger, PullSummary, RecapRow, Source, Tracks, Unit,
-    UnitKind, UnitTotals,
+    EventKind, Interrupt, KillingBlow, Logger, PullSummary, RecapRow, Source, TrackRow, Tracks,
+    Unit, UnitKind, UnitTotals,
 };
 
 const TRACK_STEP_MS: u64 = 500;
@@ -77,7 +77,7 @@ pub struct PullBuilder {
 
     // unit index -> step -> (x, y, hp_pct), kept only as "has a sample this step" via last-step tracking
     track_last_step: HashMap<usize, u64>,
-    tracks: HashMap<usize, Vec<(u64, f64, f64, f64)>>,
+    tracks: HashMap<usize, Vec<TrackRow>>,
     hp_last_step: HashMap<usize, u64>,
     hp_samples: HashMap<usize, Vec<(u64, f64)>>,
 
@@ -232,6 +232,7 @@ impl PullBuilder {
                     round1(adv.pos_x),
                     round1(adv.pos_y),
                     hp_pct,
+                    adv.ui_map_id,
                 ));
             }
             let hp_step = (t / BOSS_HP_STEP_MS) * BOSS_HP_STEP_MS;
@@ -624,7 +625,7 @@ impl PullBuilder {
             .map(|i| self.build_unit_json(i, kinds[i], &old_to_new))
             .collect();
 
-        let tracks_units: BTreeMap<String, Vec<(u64, f64, f64, f64)>> = self
+        let tracks_units: BTreeMap<String, Vec<TrackRow>> = self
             .tracks
             .into_iter()
             .filter_map(|(old, pts)| old_to_new[old].map(|new| (new.to_string(), pts)))
