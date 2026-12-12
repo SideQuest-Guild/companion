@@ -36,12 +36,13 @@ pub enum Page {
     Addon,
     Events,
     Guild,
+    Apps,
     Settings,
 }
 
 impl Page {
     /// Parses the `--page` CLI flag's value (`overview`, `standings`, `history`, `addon`, `events`, `guild`,
-    /// `settings`), used to open directly on a page for screenshots and manual testing.
+    /// `apps`, `settings`), used to open directly on a page for screenshots and manual testing.
     pub fn from_flag(s: &str) -> Option<Self> {
         match s {
             "overview" => Some(Page::Overview),
@@ -50,6 +51,7 @@ impl Page {
             "addon" => Some(Page::Addon),
             "events" => Some(Page::Events),
             "guild" => Some(Page::Guild),
+            "apps" => Some(Page::Apps),
             "settings" => Some(Page::Settings),
             _ => None,
         }
@@ -64,6 +66,7 @@ impl Page {
             Page::Addon => "rooms/armory.webp",
             Page::Events => "rooms/raid-hall.webp",
             Page::Guild => "rooms/raid-hall.webp",
+            Page::Apps => "rooms/armory.webp",
             Page::Settings => "rooms/round-table.webp",
         }
     }
@@ -81,6 +84,7 @@ const PAGES: &[(Page, &str)] = &[
     (Page::Addon, "Addon"),
     (Page::Events, "Events"),
     (Page::Guild, "Guild"),
+    (Page::Apps, "Apps"),
     (Page::Settings, "Settings"),
 ];
 
@@ -440,9 +444,13 @@ impl AppRoot {
     fn nav_links(&mut self, cx: &mut Context<Self>) -> Div {
         let is_officer =
             matches!(&self.snapshot.account, AccountState::SignedIn(m) if m.is_officer);
+        let has_private_apps = !self.snapshot.private_apps.is_empty();
         div().flex().items_center().gap_5().children(
-            PAGES.iter().filter(|(page, _)| is_officer || *page != Page::History).map(
-                |(page, label)| {
+            PAGES
+                .iter()
+                .filter(|(page, _)| is_officer || *page != Page::History)
+                .filter(|(page, _)| has_private_apps || *page != Page::Apps)
+                .map(|(page, label)| {
                     let active = *page == self.page;
                     let page = *page;
                     div()
@@ -462,8 +470,7 @@ impl AppRoot {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.go_to(page, window, cx);
                         }))
-                },
-            ),
+                }),
         )
     }
 
@@ -866,6 +873,7 @@ impl Render for AppRoot {
             )
             .into_any_element(),
             Page::Guild => pages::guild::render(&snapshot).into_any_element(),
+            Page::Apps => pages::apps::render(&snapshot, &engine).into_any_element(),
             Page::Settings => self.settings.clone().update(cx, |settings, cx| {
                 settings.render(&snapshot, window, cx).into_any_element()
             }),

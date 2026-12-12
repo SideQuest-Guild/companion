@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- An Apps tab lists any members-only app an officer has given you access to, and downloads the release built for your computer, checksum-verified against the site
+
 ## v0.10.0 (2026-12-11)
 
 ### New

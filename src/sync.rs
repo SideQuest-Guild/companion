@@ -18,12 +18,16 @@ use crate::release::{self, VersionStatus};
 use crate::state::{
     Account, AccountState, CombatLogStatus, Command, ConnectionState, Drive, DriveLeader,
     DriveRecruitRow, EventsState, GuildData, HistoryEntry, HistoryKind, InstalledAddon,
-    LastPullUpload, LoginState, Member, NewsItem, Notice, NoticeLevel, Outcome, ReminderScope,
-    RosterCharacter, RosterMember, Settings, SiteEvent, Snapshot, Standings, StandingsRow,
-    SyncPhase, SyncStatus, TokenState, WowInstall,
+    LastPullUpload, LoginState, Member, NewsItem, Notice, NoticeLevel, Outcome, PrivateApp,
+    PrivateAppAsset, PrivateAppDownload, PrivateAppRelease, ReminderScope, RosterCharacter,
+    RosterMember, Settings, SiteEvent, Snapshot, Standings, StandingsRow, SyncPhase, SyncStatus,
+    TokenState, WowInstall,
 };
 use crate::ui::format::ago;
-use crate::{addon_install, config, history, notifications, reminders, secrets, self_update, wow};
+use crate::{
+    addon_install, config, history, notifications, private_apps, reminders, secrets, self_update,
+    wow,
+};
 
 const RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 /// How often the addon's releases are checked while WoW is closed.
@@ -116,7 +120,10 @@ pub async fn run(
             _ = app_update_interval.tick() => { if engine.settings.check_app_updates { engine.check_app_update().await; } }
             _ = events_interval.tick() => { engine.refresh_events().await; }
             _ = reminder_interval.tick() => { engine.reminder_tick().await; }
-            _ = guild_data_interval.tick() => { engine.poll_guild_data().await; }
+            _ = guild_data_interval.tick() => {
+                engine.poll_guild_data().await;
+                engine.refresh_private_apps().await;
+            }
             _ = wow_poll_interval.tick() => { engine.poll_wow_running().await; }
             _ = stage_import_interval.tick() => {
                 if engine.wow_running { engine.stage_all_flavors().await; }
@@ -206,6 +213,7 @@ struct Engine {
     last_app_release: Option<release::GithubRelease>,
     events: EventsState,
     guild: GuildData,
+    private_apps: Vec<PrivateApp>,
     reminder_scheduler: reminders::ReminderScheduler,
 
     backoff: HashMap<PathBuf, BackoffEntry>,
@@ -273,6 +281,7 @@ impl Engine {
             last_app_release: None,
             events: EventsState::default(),
             guild: GuildData::default(),
+            private_apps: Vec::new(),
             reminder_scheduler: reminders::ReminderScheduler::default(),
             backoff: HashMap::new(),
             watcher: None,
@@ -318,6 +327,7 @@ impl Engine {
         self.stage_all_flavors().await;
         self.refresh_events().await;
         self.poll_guild_data().await;
+        self.refresh_private_apps().await;
     }
 
     // --- Commands ----------------------------------------------------------------------------------------------
@@ -356,6 +366,8 @@ impl Engine {
             Command::CheckAppUpdate => self.check_app_update().await,
             Command::InstallAppUpdate => self.install_app_update().await,
             Command::RefreshEvents => self.refresh_events().await,
+            Command::RefreshPrivateApps => self.refresh_private_apps().await,
+            Command::DownloadPrivateApp { slug } => self.download_private_app(slug).await,
             Command::DismissNotice(id) => {
                 self.notices.retain(|n| n.id != id);
                 self.publish();
@@ -1016,6 +1028,7 @@ impl Engine {
 
                 self.maybe_stage_import(flavor_path, token).await;
                 self.poll_guild_data().await;
+                self.refresh_private_apps().await;
             }
             Err(err) => self.handle_upload_error(saved_variables, account_name, err).await,
         }
@@ -1486,6 +1499,136 @@ impl Engine {
         }
     }
 
+    // --- Private apps ---------------------------------------------------------------------------------------
+
+    /// Refreshes the private apps (generic member downloads) the signed-in member can access: the list, then
+    /// each one's latest release and this platform's asset. Runs at the same points as
+    /// [`Self::poll_guild_data`] instead of its own timer. An older or non-member site, or the feature
+    /// switched off site-side, means an empty list, not an error.
+    async fn refresh_private_apps(&mut self) {
+        if !self.is_signed_in() {
+            return;
+        }
+        let Some(token) = self.token.clone() else { return };
+        let site = self.settings.site_url.clone();
+        let listed = match api::private_apps(&self.client, &site, &token).await {
+            Ok(apps) => apps,
+            Err(err) => {
+                tracing::debug!("private apps not available: {err:#}");
+                self.private_apps = Vec::new();
+                self.publish();
+                return;
+            }
+        };
+        let mut apps = Vec::with_capacity(listed.len());
+        for dto in listed {
+            let release =
+                match api::private_app_release(&self.client, &site, &token, &dto.slug).await {
+                    Ok(r) => PrivateAppRelease::Known {
+                        version: r.version,
+                        notes: r.notes,
+                        published_at: r.published_at,
+                        asset: private_apps::pick_asset(&r.assets).map(|a| PrivateAppAsset {
+                            name: a.name.clone(),
+                            size: a.size,
+                            sha256: a.sha256.clone(),
+                        }),
+                    },
+                    Err(err) => {
+                        tracing::debug!("release for private app {}: {err:#}", dto.slug);
+                        PrivateAppRelease::Failed(err.to_string())
+                    }
+                };
+            // Keep an in-progress or finished download across a refresh instead of resetting it to Idle.
+            let download = self
+                .private_apps
+                .iter()
+                .find(|a| a.slug == dto.slug)
+                .map(|a| a.download.clone())
+                .unwrap_or_default();
+            apps.push(PrivateApp {
+                slug: dto.slug,
+                name: dto.name,
+                summary: dto.summary,
+                release,
+                download,
+            });
+        }
+        self.private_apps = apps;
+        self.publish();
+    }
+
+    /// Downloads and verifies `slug`'s release asset for this platform, saves it to the user's Downloads
+    /// folder, and hands it to the user (launches a Windows setup, or reveals the folder otherwise).
+    async fn download_private_app(&mut self, slug: String) {
+        let Some(app) = self.private_apps.iter().find(|a| a.slug == slug).cloned() else { return };
+        let PrivateAppRelease::Known { asset: Some(asset), .. } = app.release else {
+            self.push_notice(
+                NoticeLevel::Warning,
+                format!("{} has no build for this computer yet.", app.name),
+            );
+            self.publish();
+            return;
+        };
+        let Some(token) = self.token.clone() else { return };
+        let site = self.settings.site_url.clone();
+
+        self.set_private_app_download(&slug, PrivateAppDownload::Downloading { progress: 0.0 });
+        self.publish();
+
+        let state = self.state.clone();
+        let repaint = self.repaint.clone();
+        let progress_slug = slug.clone();
+        let progress: Box<dyn Fn(f32) + Send + Sync> = Box::new(move |fraction: f32| {
+            if let Ok(mut snapshot) = state.write()
+                && let Some(entry) =
+                    snapshot.private_apps.iter_mut().find(|a| a.slug == progress_slug)
+            {
+                entry.download = PrivateAppDownload::Downloading { progress: fraction };
+            }
+            repaint();
+        });
+
+        let result = api::download_private_app_asset(
+            &self.client,
+            &site,
+            &token,
+            &slug,
+            &asset.name,
+            &asset.sha256,
+            progress.as_ref(),
+        )
+        .await;
+        match result {
+            Ok(bytes) => match private_apps::save_to_downloads(&asset.name, &bytes) {
+                Ok(path) => {
+                    self.set_private_app_download(
+                        &slug,
+                        PrivateAppDownload::Done { path: path.clone() },
+                    );
+                    private_apps::reveal_or_launch(&path);
+                }
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    tracing::warn!("saving {}: {message}", asset.name);
+                    self.set_private_app_download(&slug, PrivateAppDownload::Failed(message));
+                }
+            },
+            Err(err) => {
+                let message = format!("{err:#}");
+                tracing::warn!("downloading {}: {message}", asset.name);
+                self.set_private_app_download(&slug, PrivateAppDownload::Failed(message));
+            }
+        }
+        self.publish();
+    }
+
+    fn set_private_app_download(&mut self, slug: &str, download: PrivateAppDownload) {
+        if let Some(app) = self.private_apps.iter_mut().find(|a| a.slug == slug) {
+            app.download = download;
+        }
+    }
+
     // --- Notices, history, publishing ----------------------------------------------------------------------------
 
     fn push_notice(&mut self, level: NoticeLevel, text: String) {
@@ -1585,6 +1728,7 @@ impl Engine {
             app_version: self.app_version.clone(),
             combat_log: self.combat_log.clone(),
             last_pull: self.last_pull.clone(),
+            private_apps: self.private_apps.clone(),
         };
         match self.state.write() {
             Ok(mut guard) => *guard = snapshot,
@@ -2371,6 +2515,81 @@ mod tests {
             engine.guild.fetched_at.is_some(),
             "a tolerated 404 still counts as a completed poll"
         );
+        assert!(
+            engine.notices.is_empty(),
+            "a 404 from an older site must not raise a notice: {:?}",
+            engine.notices
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_private_apps_lands_this_platforms_asset_in_snapshot() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/private-apps"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"slug": "example-app", "name": "Example App", "summary": "A members-only tool."}
+            ])))
+            .mount(&server)
+            .await;
+        // One asset for every platform the companion ships, so this test passes no matter which
+        // platform runs it.
+        Mock::given(method("GET"))
+            .and(path("/api/private-apps/example-app/release"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tag": "v1.2.0",
+                "version": "1.2.0",
+                "published_at": null,
+                "notes": "- First release",
+                "assets": [
+                    {"name": "example-app-1.2.0-windows-x86_64-setup.exe", "size": 1, "sha256": "a"},
+                    {"name": "example-app-1.2.0-macos-universal.zip", "size": 1, "sha256": "b"},
+                    {"name": "example-app-1.2.0-linux-x86_64.tar.gz", "size": 1, "sha256": "c"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let mut engine = test_engine(server.uri(), Vec::new());
+        engine.refresh_private_apps().await;
+
+        assert_eq!(engine.private_apps.len(), 1);
+        let app = &engine.private_apps[0];
+        assert_eq!(app.slug, "example-app");
+        assert_eq!(app.name, "Example App");
+        let PrivateAppRelease::Known { version, asset, .. } = &app.release else {
+            panic!("expected a known release, got {:?}", app.release);
+        };
+        assert_eq!(version, "1.2.0");
+        assert!(asset.is_some(), "this platform always has a build in the mocked assets");
+        assert!(matches!(app.download, PrivateAppDownload::Idle));
+
+        let snapshot = match engine.state.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        assert_eq!(snapshot.private_apps.len(), 1, "the refresh must land in Snapshot too");
+    }
+
+    #[tokio::test]
+    async fn refresh_private_apps_tolerates_404_from_an_older_site() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/private-apps"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let mut engine = test_engine(server.uri(), Vec::new());
+        engine.refresh_private_apps().await;
+
+        assert!(engine.private_apps.is_empty());
         assert!(
             engine.notices.is_empty(),
             "a 404 from an older site must not raise a notice: {:?}",

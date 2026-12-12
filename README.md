@@ -80,6 +80,10 @@ Every member gets:
 - **App updates:** the companion checks its own releases every hour and, unless you switch off **Install app updates
   automatically** in Settings, installs a new version on its own after checking it the same way, then restarts into
   it. With the switch off it tells you a new version is out and installs it in a click.
+- **Apps:** if an officer has given you access to a members-only app, an **Apps** tab appears with its name,
+  summary and latest version. **Download** saves the release built for your computer to your Downloads folder
+  (checked against the site's own checksum first) and opens it for you -- a Windows installer launches right
+  away, everything else reveals its folder.
 
 Officers also get:
 

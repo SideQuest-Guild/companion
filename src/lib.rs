@@ -13,6 +13,7 @@ pub mod engine;
 pub mod history;
 pub mod notifications;
 pub mod paths;
+pub mod private_apps;
 pub mod release;
 pub mod reminders;
 pub mod secrets;

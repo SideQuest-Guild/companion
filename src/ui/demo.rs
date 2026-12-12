@@ -232,6 +232,37 @@ pub fn snapshot() -> Snapshot {
     ];
 
     let guild = guild_data(now);
+    let private_apps = vec![
+        PrivateApp {
+            slug: "example-app".into(),
+            name: "Example App".into(),
+            summary: "A members-only companion tool.".into(),
+            release: PrivateAppRelease::Known {
+                version: "1.2.0".into(),
+                notes: "- Faster startup\n- Fixed a crash on sign-in".into(),
+                published_at: Some(now - Duration::days(3)),
+                asset: Some(PrivateAppAsset {
+                    name: "example-app-1.2.0-macos-universal.zip".into(),
+                    size: 18_400_000,
+                    sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                        .into(),
+                }),
+            },
+            download: PrivateAppDownload::Idle,
+        },
+        PrivateApp {
+            slug: "example-tracker".into(),
+            name: "Example Tracker".into(),
+            summary: "Tracks something else members-only.".into(),
+            release: PrivateAppRelease::Known {
+                version: "0.4.1".into(),
+                notes: "- Initial public release".into(),
+                published_at: Some(now - Duration::days(30)),
+                asset: None,
+            },
+            download: PrivateAppDownload::Idle,
+        },
+    ];
 
     Snapshot {
         settings: Settings::default(),
@@ -267,6 +298,7 @@ pub fn snapshot() -> Snapshot {
             uploaded_at: now - Duration::minutes(6),
             url: "https://sidequest-guild.com/pulls/pull/?id=demo".into(),
         }),
+        private_apps,
     }
 }
 

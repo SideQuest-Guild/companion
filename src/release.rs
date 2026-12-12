@@ -17,7 +17,9 @@ pub const ADDON_REPO: &str = "SideQuest-Guild/addon";
 pub const APP_REPO: &str = "SideQuest-Guild/companion";
 
 const ADDON_MAX_BYTES: u64 = 50 * 1024 * 1024;
-const APP_MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// Also the size cap for a private app's release asset ([`crate::api::download_private_app_asset`]): there is
+/// no reason a member download would need to be bigger than the companion's own update.
+pub(crate) const APP_MAX_BYTES: u64 = 200 * 1024 * 1024;
 /// `SHA256SUMS.txt` is tiny; refuse to read an implausibly large one.
 const CHECKSUMS_MAX_BYTES: u64 = 1024 * 1024;
 
@@ -225,14 +227,21 @@ pub async fn download_verified(
 
     let max_bytes = max_download_bytes(release);
     let bytes = fetch_binary_capped(client, &asset.url, max_bytes, progress).await?;
-
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let actual = hex::encode(hasher.finalize());
-    if !actual.eq_ignore_ascii_case(&expected) {
-        anyhow::bail!("checksum mismatch for {asset_name}: expected {expected}, got {actual}");
-    }
+    verify_sha256(&bytes, &expected, asset_name)?;
     Ok(bytes)
+}
+
+/// Verifies `bytes` against an already-known SHA-256 (hex, case-insensitive) -- either a
+/// `SHA256SUMS.txt` entry ([`download_verified`]) or a checksum the site itself vouches for
+/// ([`crate::api::download_private_app_asset`]).
+pub(crate) fn verify_sha256(bytes: &[u8], expected_hex: &str, what: &str) -> Result<()> {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_hex) {
+        anyhow::bail!("checksum mismatch for {what}: expected {expected_hex}, got {actual}");
+    }
+    Ok(())
 }
 
 fn max_download_bytes(release: &GithubRelease) -> u64 {
@@ -301,13 +310,25 @@ async fn fetch_binary_capped(
     max_bytes: u64,
     progress: &(dyn Fn(f32) + Send + Sync),
 ) -> Result<Vec<u8>> {
-    let mut resp = client
+    let resp = client
         .get(url)
         .header(reqwest::header::USER_AGENT, user_agent())
         .send()
         .await
         .with_context(|| format!("requesting {url}"))?;
     check_github_status(&resp, &format!("downloading {url}"))?;
+    stream_capped(resp, url, max_bytes, progress).await
+}
+
+/// Streams an already-successful response body, capped at `max_bytes`, calling `progress` (0.0..=1.0) as
+/// bytes arrive. Shared by GitHub asset downloads and other verified downloads that aren't GitHub requests
+/// (e.g. [`crate::api::download_private_app_asset`]), which check their own response status first.
+pub(crate) async fn stream_capped(
+    mut resp: reqwest::Response,
+    url: &str,
+    max_bytes: u64,
+    progress: &(dyn Fn(f32) + Send + Sync),
+) -> Result<Vec<u8>> {
     let total = resp.content_length();
     if let Some(total) = total
         && total > max_bytes
@@ -496,5 +517,18 @@ mod tests {
         let releases = select_releases(parsed);
         let versions: Vec<&str> = releases.iter().map(|r| r.version.as_str()).collect();
         assert_eq!(versions, vec!["1.2.0", "1.1.0", "1.0.0"]);
+    }
+
+    #[test]
+    fn verify_sha256_accepts_matching_hash_case_insensitively() {
+        let digest = sha256_hex(b"hello world");
+        assert!(verify_sha256(b"hello world", &digest.to_uppercase(), "asset").is_ok());
+    }
+
+    #[test]
+    fn verify_sha256_rejects_mismatch() {
+        let digest = sha256_hex(b"hello world");
+        let err = verify_sha256(b"not hello world", &digest, "asset").unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
     }
 }

@@ -153,6 +153,10 @@ pub struct Snapshot {
     pub combat_log: CombatLogStatus,
     /// The most recent pull uploaded for review, if any since this run started.
     pub last_pull: Option<LastPullUpload>,
+    /// Members-only app downloads this signed-in member can access (the website's generic "private apps"
+    /// feature; nothing here names a specific product). Empty means none, not an error -- an older site or
+    /// the feature switched off both look the same.
+    pub private_apps: Vec<PrivateApp>,
 }
 
 /// Whether the companion found an active Forever combat log, and whether Advanced Combat Logging is on
@@ -546,6 +550,59 @@ pub enum NoticeLevel {
     Error,
 }
 
+/// One private app the signed-in member can access, from `GET /api/private-apps`, with its latest release
+/// and any in-progress download. The website's feature is generic (an allowlisted member gets a slug, a
+/// name and a summary); nothing here names a specific product.
+#[derive(Debug, Clone)]
+pub struct PrivateApp {
+    pub slug: String,
+    pub name: String,
+    pub summary: String,
+    pub release: PrivateAppRelease,
+    pub download: PrivateAppDownload,
+}
+
+/// An app's latest release as `GET /api/private-apps/{slug}/release` reports it.
+#[derive(Debug, Clone, Default)]
+pub enum PrivateAppRelease {
+    #[default]
+    NotChecked,
+    Checking,
+    Known {
+        /// Without the leading `v`.
+        version: String,
+        notes: String,
+        published_at: Option<DateTime<Utc>>,
+        /// This platform's release asset, when the release has one built for it; `None` hides the Download
+        /// button (e.g. no Linux build yet).
+        asset: Option<PrivateAppAsset>,
+    },
+    Failed(String),
+}
+
+/// One release asset, already matched to this platform, with the checksum the site vouches for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateAppAsset {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Progress of downloading and verifying one app's asset for this platform.
+#[derive(Debug, Clone, Default)]
+pub enum PrivateAppDownload {
+    #[default]
+    Idle,
+    Downloading {
+        progress: f32,
+    },
+    /// Saved to this path in the user's Downloads folder; verified against the release's checksum first.
+    Done {
+        path: PathBuf,
+    },
+    Failed(String),
+}
+
 /// What the UI (window or tray) asks the engine to do.
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -582,6 +639,12 @@ pub enum Command {
     CheckAppUpdate,
     InstallAppUpdate,
     RefreshEvents,
+    /// Refresh the private apps list and each one's latest release for this platform.
+    RefreshPrivateApps,
+    /// Download and verify one private app's release asset for this platform, saving it to Downloads.
+    DownloadPrivateApp {
+        slug: String,
+    },
     DismissNotice(u64),
     /// Flush state to disk; the UI exits afterwards.
     Shutdown,

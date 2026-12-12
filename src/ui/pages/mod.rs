@@ -1,4 +1,5 @@
 pub mod addon;
+pub mod apps;
 pub mod events;
 pub mod gate;
 pub mod guild;

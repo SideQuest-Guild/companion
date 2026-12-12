@@ -7,6 +7,8 @@ use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::release;
+
 /// One `reqwest::Client`, reused across requests: rustls, a 30s timeout, and an identifying user agent.
 pub fn client() -> Result<Client> {
     Client::builder()
@@ -202,9 +204,17 @@ async fn handle_response<T: for<'de> Deserialize<'de>>(
         let bytes = resp.bytes().await.map_err(|err| map_send_error(site, err))?;
         return serde_json::from_slice(&bytes).map_err(|_| ApiError::InvalidJson);
     }
+    Err(api_error_from_response(resp).await)
+}
+
+/// Turns a non-success response into an [`ApiError`], pulling a message out of its JSON body if any. Shared
+/// by [`handle_response`] and [`download_private_app_asset`], which streams a successful response's bytes
+/// itself instead of decoding JSON.
+async fn api_error_from_response(resp: reqwest::Response) -> ApiError {
+    let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     let message = extract_message(&body);
-    Err(match status {
+    match status {
         StatusCode::BAD_REQUEST => {
             ApiError::BadRequest(message.unwrap_or_else(|| status.to_string()))
         }
@@ -214,7 +224,7 @@ async fn handle_response<T: for<'de> Deserialize<'de>>(
         })),
         StatusCode::NOT_FOUND => ApiError::NotFound,
         other => ApiError::Server(other.as_u16(), message.unwrap_or_else(|| other.to_string())),
-    })
+    }
 }
 
 /// `POST {site}/api/epgp/imports` with `{"payload": payload}`. Auth is resolved before the payload is decoded, so
@@ -609,6 +619,113 @@ pub fn summary(result: &ImportResult) -> String {
         parts.push("professions updated".to_owned());
     }
     if parts.is_empty() { "No changes".to_owned() } else { parts.join(", ") }
+}
+
+// --- Private apps -------------------------------------------------------------------------------------------
+//
+// The website's generic "private apps" feature: a signed-in member sees only the apps an officer allowlisted
+// them for, by slug. Nothing here names a specific product -- `slug`, `name` and `summary` come entirely from
+// the site.
+
+fn private_apps_url(site: &str) -> String {
+    format!("{}/api/private-apps", site.trim_end_matches('/'))
+}
+
+fn private_app_release_url(site: &str, slug: &str) -> String {
+    format!("{}/api/private-apps/{}/release", site.trim_end_matches('/'), slug)
+}
+
+fn private_app_asset_url(site: &str, slug: &str, name: &str) -> String {
+    format!("{}/api/private-apps/{}/release/assets/{}", site.trim_end_matches('/'), slug, name)
+}
+
+/// One entry from `GET {site}/api/private-apps`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PrivateAppDto {
+    pub slug: String,
+    pub name: String,
+    pub summary: String,
+}
+
+/// One asset from `GET {site}/api/private-apps/{slug}/release`, with the checksum the site vouches for
+/// (computed from the upstream release's `SHA256SUMS.txt`, so this is the only verification a client needs).
+#[derive(Debug, Clone, Deserialize)]
+pub struct PrivateAppAssetDto {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// `GET {site}/api/private-apps/{slug}/release`'s body: the app's latest GitHub release, as the site sees it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PrivateAppReleaseDto {
+    pub tag: String,
+    pub version: String,
+    pub published_at: Option<DateTime<Utc>>,
+    pub notes: String,
+    pub assets: Vec<PrivateAppAssetDto>,
+}
+
+/// `GET {site}/api/private-apps`: the private apps the signed-in member can access (empty when the feature
+/// is off site-side, or the member isn't allowlisted for any).
+pub async fn private_apps(
+    client: &Client,
+    site: &str,
+    token: &str,
+) -> Result<Vec<PrivateAppDto>, ApiError> {
+    let resp = client
+        .get(private_apps_url(site))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|err| map_send_error(site, err))?;
+    handle_response(site, resp).await
+}
+
+/// `GET {site}/api/private-apps/{slug}/release`.
+pub async fn private_app_release(
+    client: &Client,
+    site: &str,
+    token: &str,
+    slug: &str,
+) -> Result<PrivateAppReleaseDto, ApiError> {
+    let resp = client
+        .get(private_app_release_url(site, slug))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|err| map_send_error(site, err))?;
+    handle_response(site, resp).await
+}
+
+/// `GET {site}/api/private-apps/{slug}/release/assets/{asset_name}` with the sync token: the site answers
+/// with a `302` to GitHub's short-lived signed asset URL, which `client` follows automatically. Because that
+/// redirect crosses hosts, reqwest drops the `Authorization` header before following it, so the sync token
+/// never reaches GitHub. The bytes are then verified against `expected_sha256` (from the same release
+/// listing) before being returned, capped at [`release::APP_MAX_BYTES`] -- the same limit the companion
+/// applies to its own update.
+pub async fn download_private_app_asset(
+    client: &Client,
+    site: &str,
+    token: &str,
+    slug: &str,
+    asset_name: &str,
+    expected_sha256: &str,
+    progress: &(dyn Fn(f32) + Send + Sync),
+) -> Result<Vec<u8>> {
+    let url = private_app_asset_url(site, slug, asset_name);
+    let resp = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|err| map_send_error(site, err))?;
+    if !resp.status().is_success() {
+        return Err(api_error_from_response(resp).await.into());
+    }
+    let bytes = release::stream_capped(resp, &url, release::APP_MAX_BYTES, progress).await?;
+    release::verify_sha256(&bytes, expected_sha256, asset_name)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1115,5 +1232,125 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ApiError::Server(500, _)));
+    }
+
+    #[tokio::test]
+    async fn private_apps_lists_accessible_apps() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/private-apps"))
+            .and(header("authorization", "Bearer sqs_test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"slug": "example-app", "name": "Example App", "summary": "A members-only tool."}
+            ])))
+            .mount(&server)
+            .await;
+
+        let apps = private_apps(&client().unwrap(), &server.uri(), "sqs_test").await.unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].slug, "example-app");
+    }
+
+    #[tokio::test]
+    async fn private_app_release_parses_assets() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/private-apps/example-app/release"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tag": "v1.2.0",
+                "version": "1.2.0",
+                "published_at": null,
+                "notes": "- Fixed a bug",
+                "assets": [
+                    {"name": "example-app-1.2.0-linux-x86_64.tar.gz", "size": 123, "sha256": "abc"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let release =
+            private_app_release(&client().unwrap(), &server.uri(), "sqs_test", "example-app")
+                .await
+                .unwrap();
+        assert_eq!(release.version, "1.2.0");
+        assert_eq!(release.assets.len(), 1);
+        assert_eq!(release.assets[0].sha256, "abc");
+    }
+
+    #[tokio::test]
+    async fn download_private_app_asset_accepts_matching_checksum() {
+        let server = MockServer::start().await;
+        let payload = b"example bytes".to_vec();
+        let digest = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(&payload);
+            hex::encode(hasher.finalize())
+        };
+        Mock::given(method("GET"))
+            .and(path("/api/private-apps/example-app/release/assets/example-app.zip"))
+            .and(header("authorization", "Bearer sqs_test"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+            .mount(&server)
+            .await;
+
+        let bytes = download_private_app_asset(
+            &client().unwrap(),
+            &server.uri(),
+            "sqs_test",
+            "example-app",
+            "example-app.zip",
+            &digest,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, payload);
+    }
+
+    #[tokio::test]
+    async fn download_private_app_asset_rejects_checksum_mismatch() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/private-apps/example-app/release/assets/example-app.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"example bytes".to_vec()))
+            .mount(&server)
+            .await;
+
+        let err = download_private_app_asset(
+            &client().unwrap(),
+            &server.uri(),
+            "sqs_test",
+            "example-app",
+            "example-app.zip",
+            "0000000000000000000000000000000000000000000000000000000000000",
+            &|_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn download_private_app_asset_maps_404_to_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/private-apps/example-app/release/assets/example-app.zip"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let err = download_private_app_asset(
+            &client().unwrap(),
+            &server.uri(),
+            "sqs_test",
+            "example-app",
+            "example-app.zip",
+            "abc",
+            &|_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("doesn't know this request"), "{err}");
     }
 }
