@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.12.0 (2026-12-13)
+
+### New
+
+- Install SideQuest Express and Pace from the Addon tab. Companion installs Polestar if you don't have it.
+- Install members-only addons into your WoW: Forever folder from Apps, separately from desktop downloads.
+
+### Fixed
+
+- macOS notifications no longer ask you to find an application named `use_default`.
+- Demo windows no longer start a real sync or send reminders.
+
 ## v0.11.0 (2026-12-12)
 
 ### New

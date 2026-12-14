@@ -104,6 +104,7 @@ pub fn snapshot() -> Snapshot {
                 ),
             },
             accounts,
+            extra_versions: Default::default(),
             inbox_staged_at: Some(now - Duration::minutes(8)),
         }],
     }];
@@ -241,6 +242,11 @@ pub fn snapshot() -> Snapshot {
                 version: "1.2.0".into(),
                 notes: "- Faster startup\n- Fixed a crash on sign-in".into(),
                 published_at: Some(now - Duration::days(3)),
+                addon: Some(PrivateAppAsset {
+                    name: "example-app-addon-1.1.0.zip".into(),
+                    size: 200_000,
+                    sha256: "0".repeat(64),
+                }),
                 asset: Some(PrivateAppAsset {
                     name: "example-app-1.2.0-macos-universal.zip".into(),
                     size: 18_400_000,
@@ -258,6 +264,7 @@ pub fn snapshot() -> Snapshot {
                 version: "0.4.1".into(),
                 notes: "- Initial public release".into(),
                 published_at: Some(now - Duration::days(30)),
+                addon: None,
                 asset: None,
             },
             download: PrivateAppDownload::Idle,
@@ -284,6 +291,7 @@ pub fn snapshot() -> Snapshot {
         history,
         addon_release,
         addon_releases,
+        installing: None,
         app_update: AppUpdate::UpToDate { checked_at: now - Duration::hours(1) },
         events,
         guild,

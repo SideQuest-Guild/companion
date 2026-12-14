@@ -10,11 +10,82 @@ use gpui_kit::component::{
     IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
-use gpui_kit::{Div, IntoElement, ParentElement as _, Styled as _, div};
+use gpui_kit::{Div, IntoElement, ParentElement as _, Styled as _, div, px};
 
 use crate::engine::EngineHandle;
-use crate::state::{Command, Release};
+use crate::state::{AddonInstall, AddonPackage, Command, Release, Snapshot};
 use crate::ui::theme::palette;
+
+/// Use the same explicit target on both pages. Never guess between multiple installations.
+pub(crate) fn game_installs(
+    snapshot: &Snapshot,
+    engine: &EngineHandle,
+    package: AddonPackage,
+) -> Div {
+    let mut rows = div().flex().flex_col().gap_2();
+    let mut found = false;
+    for flavor in
+        snapshot.installs.iter().flat_map(|i| &i.flavors).filter(|f| f.dir_name == "_forever_")
+    {
+        found = true;
+        let versions = &flavor.extra_versions;
+        let (id, installed, action) = match &package {
+            AddonPackage::Express => {
+                let installed = versions.get("polestarpack_sidequestexpress").filter(|v| {
+                    versions.get("sidequestpace") == Some(*v) && versions.contains_key("polestar")
+                });
+                (
+                    "express",
+                    installed,
+                    if installed.is_some() { "Install latest" } else { "Install Express" },
+                )
+            }
+            AddonPackage::Private(slug) => {
+                let installed = versions.get(slug);
+                (
+                    slug.as_str(),
+                    installed,
+                    if installed.is_some() { "Install latest" } else { "Install addon" },
+                )
+            }
+        };
+        let request = AddonInstall { flavor: flavor.path.clone(), package: package.clone() };
+        let busy = snapshot.installing.as_ref() == Some(&request);
+        let engine = engine.clone();
+        let path = flavor.path.join("Interface").join("AddOns");
+        let label =
+            installed.map_or_else(|| "WoW: Forever".to_owned(), |v| format!("Installed · v{v}"));
+        let info = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_sm().text_color(palette::ink()).child(label))
+            .child(div().text_xs().text_color(palette::mist2()).child(path.display().to_string()));
+        let button = Button::new(format!("install-{id}-{}", flavor.path.display()))
+            .primary()
+            .small()
+            .disabled(snapshot.installing.is_some())
+            .label(if busy { "Installing\u{2026}" } else { action })
+            .on_click(move |_, _, _| engine.send(Command::InstallExtra(request.clone())));
+        rows = rows.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .bg(palette::well())
+                .p(px(12.))
+                .child(info)
+                .child(button),
+        );
+    }
+    if !found {
+        return crate::ui::widgets::empty_state(
+            "Add your WoW: Forever folder in Settings → WoW Folders to install the addon.",
+        );
+    }
+    rows
+}
 
 /// "Check for updates" (or "Checking…", disabled, while a check is already in flight).
 pub fn check_updates_button(

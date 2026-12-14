@@ -150,7 +150,7 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) -> Self {
         let demo = demo_mode.is_some();
-        let snapshot = demo_mode.map(|mode| mode.snapshot()).unwrap_or_else(|| engine.snapshot());
+        let snapshot = engine.snapshot();
         let settings = cx.new(|cx| SettingsPage::new(&snapshot, engine.clone(), window, cx));
 
         // The OS "reduce motion" setting can change while the window is open (e.g. the user

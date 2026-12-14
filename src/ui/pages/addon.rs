@@ -8,7 +8,7 @@ use gpui_kit::{Div, IntoElement, ParentElement as _, SharedString, Styled as _, 
 
 use crate::engine::EngineHandle;
 use crate::release::{self, VersionStatus};
-use crate::state::{Command, InstalledAddon, ReleaseCheck, Snapshot};
+use crate::state::{AddonPackage, Command, InstalledAddon, ReleaseCheck, Snapshot};
 use crate::ui::addon_widgets;
 use crate::ui::format::ago;
 use crate::ui::theme::palette;
@@ -20,6 +20,12 @@ pub fn render(snapshot: &Snapshot, engine: &EngineHandle) -> impl IntoElement {
         .flex_col()
         .gap_4()
         .p_4()
+        .child(chamber_with("SideQuest Express", div().flex().flex_col().gap_2()
+            .child(div().text_sm().text_color(palette::ink())
+                .child("Alliance 1–60 guide and Pace XP timer. Installs Polestar if missing (about 95 MB)."))
+            .child(addon_widgets::game_installs(snapshot, engine, AddonPackage::Express))
+            .child(div().text_xs().text_color(palette::mist2())
+                .child("Restart WoW, then type /polestar guides and choose SideQuest Express under Community guides."))))
         .child(release_chamber(snapshot, engine))
         .child(flavors_chamber(snapshot, engine))
 }

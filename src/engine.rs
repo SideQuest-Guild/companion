@@ -48,6 +48,17 @@ impl EngineHandle {
     }
 }
 
+/// Demo windows show fixtures only. A closed command channel keeps clicks, the tray,
+/// and startup from syncing, installing updates, or notifying the real account.
+pub fn preview(snapshot: Snapshot) -> EngineHandle {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    EngineHandle {
+        state: Arc::new(RwLock::new(snapshot)),
+        tx,
+        shutdown: Arc::new((Mutex::new(true), Condvar::new())),
+    }
+}
+
 pub fn start(repaint: Repaint) -> anyhow::Result<EngineHandle> {
     let settings = config::load_settings();
     let history = crate::history::load();

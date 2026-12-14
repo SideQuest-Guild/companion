@@ -53,7 +53,10 @@ fn main() {
     let repaint: engine::Repaint =
         Arc::new(move || dirty_for_repaint.store(true, Ordering::Release));
 
-    let handle = engine::start(repaint).expect("failed to start the background engine");
+    let handle = match demo_mode {
+        Some(mode) => engine::preview(mode.snapshot()),
+        None => engine::start(repaint).expect("failed to start the background engine"),
+    };
     let start_hidden = hidden_flag || (!demo && handle.snapshot().settings.start_hidden);
 
     let requests = Arc::new(ui::InstanceRequests::default());

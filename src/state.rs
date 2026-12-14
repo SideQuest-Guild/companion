@@ -139,6 +139,8 @@ pub struct Snapshot {
     /// Released addon versions, newest first, with drafts and prereleases dropped. Populated by the same
     /// request `addon_release`'s `Known` latest comes from.
     pub addon_releases: Vec<Release>,
+    /// Only one optional installation may change AddOns at a time.
+    pub installing: Option<AddonInstall>,
     pub app_update: AppUpdate,
     pub events: EventsState,
     /// Live guild data (standings, site events, a running recruitment drive, roster, news) fetched with the
@@ -291,6 +293,8 @@ pub struct Flavor {
     pub dir_name: String,
     pub path: PathBuf,
     pub addon: InstalledAddon,
+    /// Installed optional addons, keyed by lowercase folder name.
+    pub extra_versions: std::collections::HashMap<String, String>,
     pub accounts: Vec<Account>,
     /// When the companion last wrote `SideQuest_Inbox/Inbox.lua` here (parsed back from that file's own
     /// `staged_at`), or `None` if it hasn't written one yet.
@@ -576,6 +580,8 @@ pub enum PrivateAppRelease {
         /// This platform's release asset, when the release has one built for it; `None` hides the Download
         /// button (e.g. no Linux build yet).
         asset: Option<PrivateAppAsset>,
+        /// The game addon is a separate, platform-independent asset with its own version.
+        addon: Option<PrivateAppAsset>,
     },
     Failed(String),
 }
@@ -603,6 +609,18 @@ pub enum PrivateAppDownload {
     Failed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddonInstall {
+    pub flavor: PathBuf,
+    pub package: AddonPackage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddonPackage {
+    Express,
+    Private(String),
+}
+
 /// What the UI (window or tray) asks the engine to do.
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -625,6 +643,7 @@ pub enum Command {
     TestConnection,
     Rescan,
     CheckAddonRelease,
+    InstallExtra(AddonInstall),
     /// Install an addon release into this flavor folder. `version` picks a specific release (installing it
     /// pins it, pausing auto-update until the latest is installed again); `None` installs the latest.
     InstallAddon {

@@ -16,12 +16,12 @@ use crate::combatlog::watcher::{self, WatcherConfig, WatcherEvent};
 use crate::engine::Repaint;
 use crate::release::{self, VersionStatus};
 use crate::state::{
-    Account, AccountState, CombatLogStatus, Command, ConnectionState, Drive, DriveLeader,
-    DriveRecruitRow, EventsState, GuildData, HistoryEntry, HistoryKind, InstalledAddon,
-    LastPullUpload, LoginState, Member, NewsItem, Notice, NoticeLevel, Outcome, PrivateApp,
-    PrivateAppAsset, PrivateAppDownload, PrivateAppRelease, ReminderScope, RosterCharacter,
-    RosterMember, Settings, SiteEvent, Snapshot, Standings, StandingsRow, SyncPhase, SyncStatus,
-    TokenState, WowInstall,
+    Account, AccountState, AddonInstall, AddonPackage, CombatLogStatus, Command, ConnectionState,
+    Drive, DriveLeader, DriveRecruitRow, EventsState, GuildData, HistoryEntry, HistoryKind,
+    InstalledAddon, LastPullUpload, LoginState, Member, NewsItem, Notice, NoticeLevel, Outcome,
+    PrivateApp, PrivateAppAsset, PrivateAppDownload, PrivateAppRelease, ReminderScope,
+    RosterCharacter, RosterMember, Settings, SiteEvent, Snapshot, Standings, StandingsRow,
+    SyncPhase, SyncStatus, TokenState, WowInstall,
 };
 use crate::ui::format::ago;
 use crate::{
@@ -101,6 +101,9 @@ pub async fn run(
                     Some(cmd) => if engine.handle_command(cmd).await { break; },
                     None => break,
                 }
+            }
+            Some(result) = engine.extra_jobs.join_next(), if !engine.extra_jobs.is_empty() => {
+                engine.finish_extra(result.unwrap_or_else(|err| Err(err.into())));
             }
             Some(()) = recv_optional(&mut engine.fs_events) => {
                 fs_debounce_until = Some(tokio::time::Instant::now() + FS_DEBOUNCE);
@@ -207,6 +210,8 @@ struct Engine {
 
     addon_release: crate::state::ReleaseCheck,
     last_addon_releases: Vec<release::GithubRelease>,
+    installing: Option<AddonInstall>,
+    extra_jobs: tokio::task::JoinSet<anyhow::Result<()>>,
     /// When the addon's releases were last checked, by schedule or by hand.
     last_addon_check: Option<tokio::time::Instant>,
     app_update: crate::state::AppUpdate,
@@ -276,6 +281,8 @@ impl Engine {
             wow_running: false,
             addon_release: crate::state::ReleaseCheck::NotChecked,
             last_addon_releases: Vec::new(),
+            installing: None,
+            extra_jobs: tokio::task::JoinSet::new(),
             last_addon_check: None,
             app_update: crate::state::AppUpdate::NotChecked,
             last_app_release: None,
@@ -359,6 +366,7 @@ impl Engine {
             Command::TestConnection => self.test_connection().await,
             Command::Rescan => self.rescan_and_sync(false).await,
             Command::CheckAddonRelease => self.check_addon_release().await,
+            Command::InstallExtra(request) => self.start_extra(request),
             Command::InstallAddon { flavor, version } => {
                 self.handle_install_addon_command(flavor, version).await
             }
@@ -424,6 +432,7 @@ impl Engine {
         self.connection = ConnectionState::Checking;
         self.publish();
         self.check_account().await;
+        self.refresh_private_apps().await;
         self.rescan_and_sync(false).await;
         self.refresh_events().await;
     }
@@ -534,6 +543,7 @@ impl Engine {
     fn clear_guild_data(&mut self) {
         self.events = EventsState::default();
         self.guild = GuildData::default();
+        self.private_apps.clear();
         self.site_calendar_url = None;
     }
 
@@ -670,6 +680,83 @@ impl Engine {
         self.publish();
     }
 
+    fn start_extra(&mut self, request: AddonInstall) {
+        if self.installing.is_some() || !self.is_signed_in() {
+            return;
+        }
+        let flavor = &request.flavor;
+        if !self
+            .installs
+            .iter()
+            .flat_map(|i| &i.flavors)
+            .any(|f| &f.path == flavor && f.dir_name == "_forever_")
+            || !flavor.is_dir()
+        {
+            self.push_notice(
+                NoticeLevel::Warning,
+                "Rescan your WoW folders in Settings first.".into(),
+            );
+            self.publish();
+            return;
+        }
+        let addons = flavor.join("Interface/AddOns");
+        match &request.package {
+            AddonPackage::Express => {
+                self.extra_jobs.spawn(install_express_bundle(addons));
+            }
+            AddonPackage::Private(slug) => {
+                let Some(app) = self.private_apps.iter().find(|a| a.slug == *slug) else { return };
+                let PrivateAppRelease::Known { addon: Some(asset), .. } = &app.release else {
+                    return;
+                };
+                let Some(token) = self.token.clone() else { return };
+                let client = self.client.clone();
+                let site = self.settings.site_url.clone();
+                let slug = slug.clone();
+                let asset = asset.clone();
+                self.extra_jobs.spawn(async move {
+                    let bytes = api::download_private_app_asset(
+                        &client,
+                        &site,
+                        &token,
+                        &slug,
+                        &asset.name,
+                        &asset.sha256,
+                        &|_| {},
+                    )
+                    .await?;
+                    tokio::task::spawn_blocking(move || {
+                        addon_install::install_private_addon(&bytes, &addons, &slug)
+                    })
+                    .await?
+                });
+            }
+        }
+        self.installing = Some(request);
+        self.publish();
+    }
+
+    fn finish_extra(&mut self, result: anyhow::Result<()>) {
+        let Some(request) = self.installing.take() else { return };
+        let name = match &request.package {
+            AddonPackage::Express => "SideQuest Express and Pace",
+            AddonPackage::Private(slug) => slug,
+        };
+        match result {
+            Ok(()) => {
+                self.push_notice(
+                    NoticeLevel::Success,
+                    format!("{name} installed. Restart WoW to load it."),
+                );
+            }
+            Err(err) => {
+                self.push_notice(NoticeLevel::Error, format!("Could not install {name}: {err:#}"));
+            }
+        }
+        self.discover_installs();
+        self.publish();
+    }
+
     async fn handle_install_addon_command(&mut self, flavor: PathBuf, version: Option<String>) {
         if self.last_addon_releases.is_empty() {
             match release::list(&self.client, release::ADDON_REPO, ADDON_RELEASE_LIST_LIMIT).await {
@@ -787,6 +874,7 @@ impl Engine {
         );
         for install in &mut installs {
             for flavor in &mut install.flavors {
+                wow::discovery::scan_extras(flavor, &self.private_apps);
                 for account in &mut flavor.accounts {
                     enrich_account(account, &self.sync_state);
                 }
@@ -1528,6 +1616,13 @@ impl Engine {
                         version: r.version,
                         notes: r.notes,
                         published_at: r.published_at,
+                        addon: private_apps::pick_addon(&dto.slug, &r.assets).map(|a| {
+                            PrivateAppAsset {
+                                name: a.name.clone(),
+                                size: a.size,
+                                sha256: a.sha256.clone(),
+                            }
+                        }),
                         asset: private_apps::pick_asset(&r.assets).map(|a| PrivateAppAsset {
                             name: a.name.clone(),
                             size: a.size,
@@ -1555,6 +1650,9 @@ impl Engine {
             });
         }
         self.private_apps = apps;
+        for flavor in self.installs.iter_mut().flat_map(|install| &mut install.flavors) {
+            wow::discovery::scan_extras(flavor, &self.private_apps);
+        }
         self.publish();
     }
 
@@ -1720,6 +1818,7 @@ impl Engine {
             history: self.history.clone(),
             addon_release: self.addon_release.clone(),
             addon_releases: self.last_addon_releases.iter().map(|r| r.to_state()).collect(),
+            installing: self.installing.clone(),
             app_update: self.app_update.clone(),
             events: self.events.clone(),
             guild: self.guild.clone(),
@@ -1899,6 +1998,24 @@ fn select_addon_install<'a>(
     let release = releases.iter().find(|r| r.version == target)?;
     let pin = (release.version != latest.version).then(|| release.version.clone());
     Some((release, pin))
+}
+
+async fn install_express_bundle(addons: PathBuf) -> anyhow::Result<()> {
+    // Polestar is ~95 MiB. Do not use the sync client's 30-second timeout or block sync while it downloads.
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
+        .build()?;
+    let guide = release::download_express(&client).await?;
+    let polestar = if addons.join("Polestar/Polestar.toc").try_exists()? {
+        None
+    } else {
+        Some(release::download_polestar(&client).await?)
+    };
+    tokio::task::spawn_blocking(move || {
+        addon_install::install_express(&guide, polestar.as_deref(), &addons)
+    })
+    .await?
 }
 
 fn backoff_delay(failures: u32) -> Duration {
@@ -2146,6 +2263,7 @@ mod tests {
                 dir_name: "_forever_".to_owned(),
                 path: PathBuf::from("/tmp/fake/_forever_"),
                 addon: InstalledAddon::Missing,
+                extra_versions: Default::default(),
                 accounts: vec![Account {
                     name: "ACC".to_owned(),
                     saved_variables,
@@ -2289,12 +2407,12 @@ mod tests {
         assert!(!engine.notices.iter().any(|n| n.text == NOTHING_NEW_TO_SYNC));
     }
 
-    fn addon_zip(version: &str) -> Vec<u8> {
+    fn addon_zip(root: &str, version: &str) -> Vec<u8> {
         use zip::write::SimpleFileOptions;
-        let toc = format!("## Interface: 110000\n## Version: {version}\n## Title: SideQuest\n");
+        let toc = format!("## Interface: 16001\n## Version: {version}\n## Title: {root}\n");
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let options = SimpleFileOptions::default();
-        writer.start_file("SideQuest/SideQuest.toc", options).unwrap();
+        writer.start_file(format!("{root}/{root}.toc"), options).unwrap();
         std::io::Write::write_all(&mut writer, toc.as_bytes()).unwrap();
         writer.finish().unwrap().into_inner()
     }
@@ -2309,7 +2427,7 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, ResponseTemplate};
 
-        let zip = addon_zip(version);
+        let zip = addon_zip("SideQuest", version);
         let mut hasher = Sha256::new();
         hasher.update(&zip);
         let digest = hex::encode(hasher.finalize());
@@ -2545,6 +2663,7 @@ mod tests {
                 "published_at": null,
                 "notes": "- First release",
                 "assets": [
+                    {"name": "example-app-addon-0.2.0.zip", "size": 2, "sha256": "d"},
                     {"name": "example-app-1.2.0-windows-x86_64-setup.exe", "size": 1, "sha256": "a"},
                     {"name": "example-app-1.2.0-macos-universal.zip", "size": 1, "sha256": "b"},
                     {"name": "example-app-1.2.0-linux-x86_64.tar.gz", "size": 1, "sha256": "c"}
@@ -2560,10 +2679,11 @@ mod tests {
         let app = &engine.private_apps[0];
         assert_eq!(app.slug, "example-app");
         assert_eq!(app.name, "Example App");
-        let PrivateAppRelease::Known { version, asset, .. } = &app.release else {
+        let PrivateAppRelease::Known { version, asset, addon, .. } = &app.release else {
             panic!("expected a known release, got {:?}", app.release);
         };
         assert_eq!(version, "1.2.0");
+        assert_eq!(addon.as_ref().unwrap().name, "example-app-addon-0.2.0.zip");
         assert!(asset.is_some(), "this platform always has a build in the mocked assets");
         assert!(matches!(app.download, PrivateAppDownload::Idle));
 
@@ -2572,6 +2692,70 @@ mod tests {
             Err(poisoned) => poisoned.into_inner().clone(),
         };
         assert_eq!(snapshot.private_apps.len(), 1, "the refresh must land in Snapshot too");
+    }
+
+    #[tokio::test]
+    async fn private_addon_installs_only_into_the_selected_detected_forever_folder() {
+        use sha2::{Digest, Sha256};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let target = second.path().join("_forever_");
+        let other = root.path().join("_forever_");
+        let retail = root.path().join("_retail_");
+        for folder in [&target, &other, &retail] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let mut engine = test_engine(server.uri(), vec![root.path().into(), second.path().into()]);
+        let zip = addon_zip("Example", "0.2.0");
+        let asset = PrivateAppAsset {
+            name: "example-addon-0.2.0.zip".into(),
+            size: zip.len() as u64,
+            sha256: hex::encode(Sha256::digest(&zip)),
+        };
+        Mock::given(method("GET"))
+            .and(path("/api/private-apps/example/release/assets/example-addon-0.2.0.zip"))
+            .and(header("authorization", "Bearer sqs_test"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(zip))
+            .expect(1)
+            .mount(&server)
+            .await;
+        engine.private_apps.push(PrivateApp {
+            slug: "example".into(),
+            name: "Example".into(),
+            summary: String::new(),
+            release: PrivateAppRelease::Known {
+                version: "0.3.0".into(),
+                notes: String::new(),
+                published_at: None,
+                asset: None,
+                addon: Some(asset),
+            },
+            download: PrivateAppDownload::Idle,
+        });
+        engine.discover_installs();
+        let install = |dir: &Path, slug: &str| AddonInstall {
+            flavor: dir.into(),
+            package: AddonPackage::Private(slug.into()),
+        };
+        engine.start_extra(install(&retail, "example"));
+        engine.start_extra(install(&target, "unauthorized"));
+        assert!(engine.extra_jobs.is_empty());
+        engine.handle_command(Command::InstallExtra(install(&target, "example"))).await;
+        engine.start_extra(install(&other, "example"));
+        let result = engine.extra_jobs.join_next().await.unwrap().unwrap();
+        engine.finish_extra(result);
+        assert!(target.join("Interface/AddOns/Example/Example.toc").is_file());
+        assert!(!other.join("Interface/AddOns/Example").exists());
+        assert!(!retail.join("Interface/AddOns/Example").exists());
+        let snapshot = engine.state.read().unwrap();
+        let flavor =
+            snapshot.installs.iter().flat_map(|i| &i.flavors).find(|f| f.path == target).unwrap();
+        assert_eq!(flavor.extra_versions["example"], "0.2.0");
+        assert!(snapshot.installing.is_none());
     }
 
     #[tokio::test]

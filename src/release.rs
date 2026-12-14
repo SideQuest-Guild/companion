@@ -15,11 +15,19 @@ use sha2::{Digest, Sha256};
 pub const ADDON_REPO: &str = "SideQuest-Guild/addon";
 /// This app's own repository.
 pub const APP_REPO: &str = "SideQuest-Guild/companion";
+/// The guild publishes the Express guide and Pace together, including beta releases.
+const EXPRESS_REPO: &str = "SideQuest-Guild/sidequest-polestar-express";
+/// Upstream Polestar, not guild-owned: only its official stable (non-draft, non-prerelease)
+/// releases are ever installed, via the same [`latest`] path used for [`ADDON_REPO`]/[`APP_REPO`].
+const POLESTAR_REPO: &str = "fitzforge/polestar";
 
 const ADDON_MAX_BYTES: u64 = 50 * 1024 * 1024;
 /// Also the size cap for a private app's release asset ([`crate::api::download_private_app_asset`]): there is
 /// no reason a member download would need to be bigger than the companion's own update.
 pub(crate) const APP_MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// Current Polestar stable release is ~94 MiB (98,939,128 bytes); capped with headroom for
+/// growth, not left unbounded.
+const POLESTAR_MAX_BYTES: u64 = 150 * 1024 * 1024;
 /// `SHA256SUMS.txt` is tiny; refuse to read an implausibly large one.
 const CHECKSUMS_MAX_BYTES: u64 = 1024 * 1024;
 
@@ -140,12 +148,46 @@ pub async fn list(client: &reqwest::Client, repo: &str, limit: u32) -> Result<Ve
 fn select_releases(parsed: Vec<GhRelease>) -> Vec<GithubRelease> {
     let mut releases: Vec<GithubRelease> =
         parsed.into_iter().filter(|r| !r.draft && !r.prerelease).map(from_gh).collect();
+    sort_releases_newest_first(&mut releases);
+    releases
+}
+
+/// Drops only drafts (keeping prereleases), then sorts newest first by semver. Used for
+/// [`EXPRESS_REPO`], whose current release is a published beta rather than a full release.
+fn select_releases_keep_prerelease(parsed: Vec<GhRelease>) -> Vec<GithubRelease> {
+    let mut releases: Vec<GithubRelease> =
+        parsed.into_iter().filter(|r| !r.draft).map(from_gh).collect();
+    sort_releases_newest_first(&mut releases);
+    releases
+}
+
+fn sort_releases_newest_first(releases: &mut [GithubRelease]) {
     releases.sort_by(|a, b| match (lenient_version(&a.version), lenient_version(&b.version)) {
         (Some(va), Some(vb)) => vb.cmp(&va),
         // Unparsable versions keep GitHub's own (already newest-first) relative order.
         _ => Ordering::Equal,
     });
-    releases
+}
+
+/// Fetch the current release of `repo`, keeping a published prerelease (but still dropping
+/// drafts). Only [`EXPRESS_REPO`] uses this; every other repo goes through [`latest`], which
+/// relies on GitHub's own `/releases/latest` endpoint to stay stable-only.
+async fn latest_including_prerelease(
+    client: &reqwest::Client,
+    repo: &str,
+) -> Result<GithubRelease> {
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+    let resp = gh_request(client, &url)
+        .send()
+        .await
+        .with_context(|| format!("requesting releases of {repo}"))?;
+    check_github_status(&resp, &format!("listing releases of {repo}"))?;
+    let body: Vec<GhRelease> =
+        resp.json().await.with_context(|| format!("parsing releases of {repo}"))?;
+    select_releases_keep_prerelease(body)
+        .into_iter()
+        .next()
+        .with_context(|| format!("{repo} has no published (non-draft) release"))
 }
 
 /// How an installed version compares to the latest release's.
@@ -221,14 +263,8 @@ pub async fn download_verified(
             )
         })?;
 
-    let checksums_text = fetch_text(client, &checksums_asset.url, CHECKSUMS_MAX_BYTES).await?;
-    let expected = parse_sha256sums(&checksums_text, asset_name)
-        .with_context(|| format!("SHA256SUMS.txt has no entry for {asset_name}"))?;
-
-    let max_bytes = max_download_bytes(release);
-    let bytes = fetch_binary_capped(client, &asset.url, max_bytes, progress).await?;
-    verify_sha256(&bytes, &expected, asset_name)?;
-    Ok(bytes)
+    download_asset_verified(client, asset, checksums_asset, max_download_bytes(release), progress)
+        .await
 }
 
 /// Verifies `bytes` against an already-known SHA-256 (hex, case-insensitive) -- either a
@@ -246,9 +282,82 @@ pub(crate) fn verify_sha256(bytes: &[u8], expected_hex: &str, what: &str) -> Res
 
 fn max_download_bytes(release: &GithubRelease) -> u64 {
     match repo_from_html_url(&release.html_url).as_deref() {
-        Some(ADDON_REPO) => ADDON_MAX_BYTES,
+        Some(ADDON_REPO | EXPRESS_REPO) => ADDON_MAX_BYTES,
         _ => APP_MAX_BYTES,
     }
+}
+
+/// Finds the asset whose name case-insensitively starts with `prefix` and ends with `.zip`, with
+/// none of `exclude`'s substrings in its name. Used to pick the primary installer zip out of a
+/// release that may also ship companion archives (e.g. upstream Polestar's `Polestar-Recorder-*.zip`).
+fn find_zip_asset<'a>(
+    release: &'a GithubRelease,
+    prefix: &str,
+    exclude: &[&str],
+) -> Option<&'a Asset> {
+    let prefix = prefix.to_ascii_lowercase();
+    release.assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.starts_with(&prefix)
+            && lower.ends_with(".zip")
+            && !exclude.iter().any(|s| lower.contains(&s.to_ascii_lowercase()))
+    })
+}
+
+/// Finds a release's checksums manifest, accepting either `SHA256SUMS.txt` (the guild's own
+/// convention) or the extensionless `SHA256SUMS` (upstream Polestar's).
+fn find_checksums_asset(release: &GithubRelease) -> Option<&Asset> {
+    release
+        .assets
+        .iter()
+        .find(|a| matches!(a.name.to_ascii_lowercase().as_str(), "sha256sums" | "sha256sums.txt"))
+}
+
+/// Shared by [`download_express`] and [`download_polestar`]: fetches `checksums_asset`, requires
+/// it to have an entry for `asset`, downloads `asset` capped at `max_bytes`, and verifies it.
+async fn download_asset_verified(
+    client: &reqwest::Client,
+    asset: &Asset,
+    checksums_asset: &Asset,
+    max_bytes: u64,
+    progress: &(dyn Fn(f32) + Send + Sync),
+) -> Result<Vec<u8>> {
+    let checksums_text = fetch_text(client, &checksums_asset.url, CHECKSUMS_MAX_BYTES).await?;
+    let expected = parse_sha256sums(&checksums_text, &asset.name)
+        .with_context(|| format!("{} has no entry for {}", checksums_asset.name, asset.name))?;
+    let bytes = fetch_binary_capped(client, &asset.url, max_bytes, progress).await?;
+    verify_sha256(&bytes, &expected, &asset.name)?;
+    Ok(bytes)
+}
+
+/// Download the verified Express and Pace bundle, including published betas.
+pub async fn download_express(client: &reqwest::Client) -> Result<Vec<u8>> {
+    let release = latest_including_prerelease(client, EXPRESS_REPO).await?;
+    let asset = find_zip_asset(&release, "SideQuest-Express-", &[])
+        .with_context(|| format!("release {} has no SideQuest-Express-*.zip asset", release.tag))?;
+    let checksums = release
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS.txt")
+        .context("Express release is missing SHA256SUMS.txt")?;
+    download_asset_verified(client, asset, checksums, ADDON_MAX_BYTES, &|_| {}).await
+}
+
+/// Download the current official Polestar release: stable only, via the same [`latest`] path
+/// used for [`ADDON_REPO`]/[`APP_REPO`] (no draft or prerelease). Rejects anything but the
+/// primary `Polestar-*.zip`; upstream also ships a `Polestar-Recorder-*.zip` companion that is
+/// never wanted here. Verified against upstream's extensionless `SHA256SUMS`.
+pub async fn download_polestar(client: &reqwest::Client) -> Result<Vec<u8>> {
+    let release = latest(client, POLESTAR_REPO).await?;
+    let asset = find_zip_asset(&release, "Polestar-", &["recorder"])
+        .with_context(|| format!("release {} has no Polestar-*.zip asset", release.tag))?;
+    let checksums = find_checksums_asset(&release).with_context(|| {
+        format!(
+            "release {} is missing a checksums manifest; refusing to install an unverified download",
+            release.tag
+        )
+    })?;
+    download_asset_verified(client, asset, checksums, POLESTAR_MAX_BYTES, &|_| {}).await
 }
 
 fn repo_from_html_url(html_url: &str) -> Option<String> {
@@ -530,5 +639,152 @@ mod tests {
         let digest = sha256_hex(b"hello world");
         let err = verify_sha256(b"not hello world", &digest, "asset").unwrap_err();
         assert!(err.to_string().contains("checksum mismatch"), "{err}");
+    }
+
+    #[test]
+    fn find_zip_asset_skips_companion_archives_and_non_zip() {
+        let release = release_with_assets(
+            "https://example.invalid",
+            &[
+                ("Polestar-Recorder-0.4.5.2.zip", "/recorder.zip"),
+                ("Polestar-0.4.5.2.exe", "/polestar.exe"),
+                ("Polestar-0.4.5.2.zip", "/polestar.zip"),
+                ("SHA256SUMS", "/SHA256SUMS"),
+            ],
+        );
+        let found = find_zip_asset(&release, "Polestar-", &["recorder"]).unwrap();
+        assert_eq!(found.name, "Polestar-0.4.5.2.zip");
+    }
+
+    #[test]
+    fn find_zip_asset_matches_prefix_case_insensitively() {
+        let release = release_with_assets(
+            "https://example.invalid",
+            &[("sidequest-express-1.1.1.zip", "/a")],
+        );
+        let found = find_zip_asset(&release, "SideQuest-Express-", &[]).unwrap();
+        assert_eq!(found.name, "sidequest-express-1.1.1.zip");
+    }
+
+    #[test]
+    fn find_zip_asset_returns_none_without_a_match() {
+        let release = release_with_assets(
+            "https://example.invalid",
+            &[("Polestar-Recorder-0.4.5.2.zip", "/recorder.zip"), ("SHA256SUMS", "/s")],
+        );
+        assert!(find_zip_asset(&release, "Polestar-", &["recorder"]).is_none());
+    }
+
+    #[test]
+    fn find_checksums_asset_accepts_with_and_without_extension() {
+        let with_ext = release_with_assets("https://example.invalid", &[("SHA256SUMS.txt", "/a")]);
+        assert_eq!(find_checksums_asset(&with_ext).unwrap().name, "SHA256SUMS.txt");
+
+        let without_ext = release_with_assets("https://example.invalid", &[("SHA256SUMS", "/a")]);
+        assert_eq!(find_checksums_asset(&without_ext).unwrap().name, "SHA256SUMS");
+
+        let neither = release_with_assets("https://example.invalid", &[("checksums.txt", "/a")]);
+        assert!(find_checksums_asset(&neither).is_none());
+    }
+
+    #[test]
+    fn select_releases_keep_prerelease_drops_drafts_keeps_prerelease_sorts_newest() {
+        // Express's situation: the only published release so far is a beta/prerelease.
+        let parsed = vec![
+            gh_release("v2.0.0-draft", true, false),
+            gh_release("v1.1.1", false, true),
+            gh_release("v1.0.0", false, false),
+        ];
+        let releases = select_releases_keep_prerelease(parsed);
+        let versions: Vec<&str> = releases.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(versions, vec!["1.1.1", "1.0.0"]);
+    }
+
+    #[tokio::test]
+    async fn download_asset_verified_accepts_matching_checksum() {
+        let server = MockServer::start().await;
+        let payload = b"express guide bytes".to_vec();
+        let digest = sha256_hex(&payload);
+        Mock::given(method("GET"))
+            .and(path("/asset.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/SHA256SUMS"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(format!("{digest}  asset.zip\n")),
+            )
+            .mount(&server)
+            .await;
+        let asset =
+            Asset { name: "asset.zip".into(), url: format!("{}/asset.zip", server.uri()), size: 0 };
+        let checksums = Asset {
+            name: "SHA256SUMS".into(),
+            url: format!("{}/SHA256SUMS", server.uri()),
+            size: 0,
+        };
+        let client = reqwest::Client::new();
+        let bytes =
+            download_asset_verified(&client, &asset, &checksums, 1024, &|_| {}).await.unwrap();
+        assert_eq!(bytes, payload);
+    }
+
+    #[tokio::test]
+    async fn download_asset_verified_rejects_checksum_mismatch() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/asset.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello world".to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/SHA256SUMS"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("{}  asset.zip\n", "0".repeat(64))),
+            )
+            .mount(&server)
+            .await;
+        let asset =
+            Asset { name: "asset.zip".into(), url: format!("{}/asset.zip", server.uri()), size: 0 };
+        let checksums = Asset {
+            name: "SHA256SUMS".into(),
+            url: format!("{}/SHA256SUMS", server.uri()),
+            size: 0,
+        };
+        let client = reqwest::Client::new();
+        let err =
+            download_asset_verified(&client, &asset, &checksums, 1024, &|_| {}).await.unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn download_asset_verified_requires_checksum_entry_for_asset() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/asset.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello world".to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/SHA256SUMS"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("{}  other-file.zip\n", "a".repeat(64))),
+            )
+            .mount(&server)
+            .await;
+        let asset =
+            Asset { name: "asset.zip".into(), url: format!("{}/asset.zip", server.uri()), size: 0 };
+        let checksums = Asset {
+            name: "SHA256SUMS".into(),
+            url: format!("{}/SHA256SUMS", server.uri()),
+            size: 0,
+        };
+        let client = reqwest::Client::new();
+        let err =
+            download_asset_verified(&client, &asset, &checksums, 1024, &|_| {}).await.unwrap_err();
+        assert!(err.to_string().contains("no entry"), "{err}");
     }
 }

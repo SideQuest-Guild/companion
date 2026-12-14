@@ -9,7 +9,10 @@ use gpui_kit::component::{
 use gpui_kit::{Div, IntoElement, ParentElement as _, Styled as _, div};
 
 use crate::engine::EngineHandle;
-use crate::state::{Command, PrivateApp, PrivateAppDownload, PrivateAppRelease, Snapshot};
+use crate::state::{
+    AddonPackage, Command, PrivateApp, PrivateAppDownload, PrivateAppRelease, Snapshot,
+};
+use crate::ui::addon_widgets;
 use crate::ui::theme::palette;
 use crate::ui::widgets::{chamber_with, empty_state};
 
@@ -20,28 +23,32 @@ pub fn render(snapshot: &Snapshot, engine: &EngineHandle) -> impl IntoElement {
             page.child(chamber_with("Apps", empty_state("No private apps available to you yet.")));
     } else {
         for app in &snapshot.private_apps {
-            page = page.child(app_chamber(app, engine));
+            page = page.child(app_chamber(app, snapshot, engine));
         }
     }
     page
 }
 
-fn app_chamber(app: &PrivateApp, engine: &EngineHandle) -> Div {
-    let header = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(div().text_lg().text_color(palette::ink()).child(app.name.clone()))
-        .child(version_tag(&app.release));
-    let summary = div().text_sm().text_color(palette::mist2()).child(app.summary.clone());
-    let body = div()
+fn app_chamber(app: &PrivateApp, snapshot: &Snapshot, engine: &EngineHandle) -> Div {
+    let mut body = div()
         .flex()
         .flex_col()
+        .gap_3()
+        .child(div().text_sm().text_color(palette::mist2()).child(app.summary.clone()));
+    if let PrivateAppRelease::Known { addon: Some(_), .. } = &app.release {
+        body = body.child(addon_widgets::game_installs(
+            snapshot,
+            engine,
+            AddonPackage::Private(app.slug.clone()),
+        ));
+    }
+    let desktop = div()
+        .flex()
+        .items_center()
         .gap_2()
-        .child(header)
-        .child(summary)
-        .child(download_area(app, engine));
-    chamber_with(app.name.clone(), body)
+        .child(div().text_sm().text_color(palette::ink()).child("Desktop app"))
+        .child(version_tag(&app.release));
+    chamber_with(app.name.clone(), body.child(desktop).child(download_area(app, engine)))
 }
 
 fn version_tag(release: &PrivateAppRelease) -> Div {
@@ -85,7 +92,7 @@ fn download_control(app: &PrivateApp, engine: &EngineHandle) -> Div {
         )
     };
     match &app.download {
-        PrivateAppDownload::Idle => div().child(button("Download", "download")),
+        PrivateAppDownload::Idle => div().flex().child(button("Download desktop app", "download")),
         PrivateAppDownload::Downloading { progress } => div()
             .text_xs()
             .text_color(palette::mist2())
@@ -100,7 +107,7 @@ fn download_control(app: &PrivateApp, engine: &EngineHandle) -> Div {
                     .text_color(palette::mist2())
                     .child(format!("Saved to {}", path.display())),
             )
-            .child(button("Download again", "redownload")),
+            .child(div().flex().child(button("Download desktop app again", "redownload"))),
         PrivateAppDownload::Failed(err) => div()
             .flex()
             .flex_col()

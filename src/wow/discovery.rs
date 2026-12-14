@@ -244,6 +244,28 @@ pub fn find_addon(flavor_dir: &Path) -> InstalledAddon {
     }
 }
 
+/// Only inspect manifests for optional packages we actually offer. A member app's slug
+/// is lowercase, but its folder and TOC can use mixed case, including on Linux.
+pub(crate) fn scan_extras(flavor: &mut Flavor, apps: &[crate::state::PrivateApp]) {
+    flavor.extra_versions.clear();
+    let addons = flavor.path.join("Interface/AddOns");
+    let Ok(entries) = std::fs::read_dir(addons) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !matches!(name, "Polestar" | "PolestarPack_SideQuestExpress" | "SideQuestPace")
+            && !apps.iter().any(|app| app.slug.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        if let Ok(toc) = std::fs::read_to_string(entry.path().join(format!("{name}.toc")))
+            && let Some(version) = read_toc_version(&toc)
+        {
+            flavor.extra_versions.insert(name.to_ascii_lowercase(), version);
+        }
+    }
+}
+
 /// The `## Version:` value without the tag's leading `v` (`v0.5.2` reads as `0.5.2`), the same form as a release's
 /// version, so the two compare and display alike.
 fn read_toc_version(text: &str) -> Option<String> {
@@ -309,7 +331,14 @@ pub fn scan_install(
             let addon = find_addon(&path);
             let accounts = find_accounts(&path, disabled_accounts);
             let inbox_staged_at = super::inbox_file::read_status(&path).map(|s| s.staged_at);
-            Flavor { dir_name, path, addon, accounts, inbox_staged_at }
+            Flavor {
+                dir_name,
+                path,
+                addon,
+                extra_versions: Default::default(),
+                accounts,
+                inbox_staged_at,
+            }
         })
         .collect();
     Some(WowInstall { root: root.to_path_buf(), source, flavors })

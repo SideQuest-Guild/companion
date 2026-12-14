@@ -38,6 +38,21 @@ pub fn pick_asset(assets: &[PrivateAppAssetDto]) -> Option<&PrivateAppAssetDto> 
     pick_asset_for(std::env::consts::OS, std::env::consts::ARCH, assets)
 }
 
+/// A desktop build and its addon need not use the same version.
+pub(crate) fn pick_addon<'a>(
+    slug: &str,
+    assets: &'a [PrivateAppAssetDto],
+) -> Option<&'a PrivateAppAssetDto> {
+    let prefix = format!("{slug}-addon-");
+    assets.iter().find(|asset| {
+        asset
+            .name
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".zip"))
+            .is_some_and(|version| semver::Version::parse(version).is_ok())
+    })
+}
+
 /// Saves `bytes` under `asset_name` in the user's Downloads folder, overwriting any previous download of the
 /// same name.
 pub fn save_to_downloads(asset_name: &str, bytes: &[u8]) -> Result<PathBuf> {
@@ -76,6 +91,18 @@ mod tests {
 
     fn asset(name: &str) -> PrivateAppAssetDto {
         PrivateAppAssetDto { name: name.to_owned(), size: 1, sha256: "deadbeef".to_owned() }
+    }
+
+    #[test]
+    fn private_addon_matches_only_its_app_and_has_an_independent_version() {
+        let assets = [
+            asset("another-addon-1.0.0.zip"),
+            asset("example-app-2.0.0-windows-x86_64.zip"),
+            asset("example-addon-../other.zip"),
+            asset("example-addon-0.2.0.zip"),
+        ];
+        assert_eq!(pick_addon("example", &assets).unwrap().name, "example-addon-0.2.0.zip");
+        assert!(pick_addon("absent", &assets).is_none());
     }
 
     #[test]
