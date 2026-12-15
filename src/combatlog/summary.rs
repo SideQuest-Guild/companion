@@ -304,20 +304,22 @@ impl PullBuilder {
         }
         let t = t_ms.max(0) as u64;
         let (x, y) = self.units[idx].last_pos.unwrap_or((0.0, 0.0));
+        // The log writes overkill -1 for a hit that didn't overkill (and the last hit logged before a death often
+        // didn't: the killing one can go unlogged). The site takes 0 or more, and rejected a whole pull over a -1.
         let killing_blow = match self.last_hit_on.get(&idx) {
             Some(hit) => KillingBlow {
                 source: hit.source,
                 spell_id: hit.spell_id,
                 spell: hit.spell_name.clone(),
                 amount: hit.amount,
-                overkill: hit.overkill,
+                overkill: hit.overkill.max(0),
             },
             None => KillingBlow {
                 source: idx,
                 spell_id: 0,
                 spell: "Unknown".to_owned(),
                 amount: 0,
-                overkill: -1,
+                overkill: 0,
             },
         };
         let window_start = t.saturating_sub(RECAP_WINDOW_MS);
