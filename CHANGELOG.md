@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.12.1 (2026-12-15)
+
+### Fixed
+
+- Boss pulls upload again: Companion reads the combat log's new timestamps, which now end in your time zone (20:14:49.171-6)
+- A pull whose deaths ended on a hit without overkill is no longer rejected by the site
+
 ## v0.12.0 (2026-12-13)
 
 ### New
