@@ -102,16 +102,16 @@ Officers also get:
 
 ## After-pull review
 
-Seconds after a boss pull ends (a wipe or a kill), the companion uploads a short summary for
-[sidequest-guild.com](https://sidequest-guild.com) to turn into a 2D position replay, who died to what, avoidable
-damage, a boss timeline and AI coaching notes. **Overview** shows whether your combat log was found and is being
-watched, and a link to your last pull's review the moment it's ready.
+Companion watches the combat log while you play. No `/reload` is needed. Once the game writes the end of a
+boss fight, Companion waits a few seconds for late hits and uploads a short summary. The game can buffer log
+entries, so the upload may not happen immediately. **Overview** shows whether Companion found the log and links
+to the replay. The [pull list](https://sidequest-guild.com/pulls/) and Discord post update when analysis finishes.
 
 **What's uploaded:** only a summary built from the fight between `ENCOUNTER_START` and `ENCOUNTER_END` --
 positions, health, deaths, damage taken, debuffs, enemy casts, interrupts and dispels -- never the raw combat log
 file, and never anything from outside a boss pull (trash, downtime between pulls, or your General chat). Turn it
-off any time with **Upload boss pulls for review** in Settings → Sync (on by default); switch on **Notify when a
-pull review is ready** there too if you'd like a desktop notification with the link.
+off any time with **Upload boss pulls for review** in Settings → Sync (on by default). Turn on **Notify when a
+boss pull uploads** there for a desktop notification.
 
 **Turning on Advanced Combat Logging:** the review needs positions and health, which only Advanced Combat Logging
 records. Type `/combatlog` in game, or turn it on for good under **Options → Network → Advanced Combat Logging**.

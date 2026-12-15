@@ -118,6 +118,9 @@ pub enum EventKind {
     UnitDied {
         base: Base,
     },
+    Summon {
+        base: Base,
+    },
     /// `SWING_DAMAGE`/`SWING_DAMAGE_LANDED`/`SPELL_DAMAGE`/`SPELL_PERIODIC_DAMAGE`/`RANGE_DAMAGE`/
     /// `DAMAGE_SHIELD`/`ENVIRONMENTAL_DAMAGE`, already resolved to a synthetic "Melee" (id 1) or
     /// environmental (id 0) spell where the raw event has none.

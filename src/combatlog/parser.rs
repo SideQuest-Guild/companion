@@ -375,6 +375,7 @@ fn parse_cleu(ts: NaiveDateTime, name: &str, tokens: &[String]) -> LineResult {
     };
     match name {
         "UNIT_DIED" => LineResult::Event(Event { ts, kind: EventKind::UnitDied { base } }),
+        "SPELL_SUMMON" => LineResult::Event(Event { ts, kind: EventKind::Summon { base } }),
         "SWING_DAMAGE" => parse_swing_damage(ts, "SWING_DAMAGE", base, rest),
         "SWING_DAMAGE_LANDED" => parse_swing_damage(ts, "SWING_DAMAGE_LANDED", base, rest),
         "SPELL_DAMAGE" | "SPELL_PERIODIC_DAMAGE" | "RANGE_DAMAGE" | "DAMAGE_SHIELD" => {
@@ -393,7 +394,7 @@ fn parse_cleu(ts: NaiveDateTime, name: &str, tokens: &[String]) -> LineResult {
         | "SPELL_AURA_BROKEN_SPELL" => parse_aura(ts, base, rest, false),
         // SPELL_AURA_REFRESH, SWING_MISSED, SPELL_MISSED, RANGE_MISSED, DAMAGE_SHIELD_MISSED,
         // SPELL_CAST_FAILED, SPELL_ENERGIZE/_PERIODIC_ENERGIZE, SPELL_DRAIN, SPELL_ABSORBED,
-        // SPELL_EXTRA_ATTACKS, SPELL_SUMMON, SPELL_CREATE, MAP_CHANGE, PARTY_KILL, CHALLENGE_MODE_*: known
+        // SPELL_EXTRA_ATTACKS, SPELL_CREATE, MAP_CHANGE, PARTY_KILL, CHALLENGE_MODE_*: known
         // but not needed for PullSummary v1.
         _ => LineResult::Ignored,
     }

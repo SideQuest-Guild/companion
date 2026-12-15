@@ -336,7 +336,7 @@ async fn attempt_upload(req: UploadAttempt) {
                     let label = if req.success { "Kill" } else { "Wipe" };
                     crate::notifications::notify(
                         "SideQuest Companion",
-                        &format!("{label} · {} — your pull review is ready", req.encounter_name),
+                        &format!("{label} · {} — pull uploaded", req.encounter_name),
                     );
                 }
                 return;

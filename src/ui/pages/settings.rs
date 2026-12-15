@@ -442,7 +442,7 @@ impl SettingsPage {
                 ))
                 .child(labeled_switch(
                     "notify-pull-upload",
-                    "Notify when a pull review is ready",
+                    "Notify when a boss pull uploads",
                     self.draft.notify_on_pull_upload,
                     cx.listener(|this, v, _, cx| {
                         this.draft.notify_on_pull_upload = *v;

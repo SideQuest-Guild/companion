@@ -95,6 +95,14 @@ fn acl_on_dungeon_boss_yields_one_pull_for_fenrus_the_devourer() {
         "every player should have a spec from COMBATANT_INFO"
     );
 
+    // The heal's advanced block names its recipient, not the totem or its owner.
+    let shaman = pull.units.iter().position(|u| u.name == "Player4").unwrap();
+    let (totem, unit) =
+        pull.units.iter().enumerate().find(|(_, u)| u.name == "Healing Stream Totem").unwrap();
+    assert_eq!(unit.kind, sidequest_companion::combatlog::types::UnitKind::Pet);
+    assert_eq!(unit.owner, Some(shaman));
+    assert!(pull.totals.iter().any(|t| t.unit == totem && t.healing_done > 0));
+
     assert!(!pull.boss_hp.is_empty(), "the boss took damage, so boss_hp should have samples");
     assert!(!pull.tracks.units.is_empty(), "at least one unit's position should have been tracked");
 

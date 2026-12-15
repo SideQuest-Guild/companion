@@ -164,18 +164,18 @@ impl PullBuilder {
     }
 
     fn register(&mut self, guid: &str, name: Option<&str>, flags: u32) -> usize {
+        // Later events can lose a despawned unit's name. Keep the last real name for its GUID.
+        let name = name.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
         if self.logger.is_none()
             && flags & types::flags::MINE != 0
+            && types::is_player_type(flags)
             && let Some(name) = name
-            && !name.is_empty()
         {
             self.logger = Some((guid.to_owned(), player_short_name(name)));
         }
         if let Some(&idx) = self.index_of.get(guid) {
             let unit = &mut self.units[idx];
-            if let Some(name) = name
-                && !name.is_empty()
-            {
+            if let Some(name) = name {
                 unit.name = name.to_owned();
             }
             unit.flags |= flags;
@@ -261,6 +261,19 @@ impl PullBuilder {
                 }
             }
             EventKind::UnitDied { base } => self.on_unit_died(base, t_ms),
+            EventKind::Summon { base } => {
+                // Totems initially have NPC flags. Their periodic heals report the recipient's
+                // advanced block, so we may never see an owner GUID on a later event.
+                if types::is_group(base.src_flags)
+                    && let (Some(src), Some(dst)) = (&base.src_guid, &base.dst_guid)
+                    && src != dst
+                    && !types::is_player_type(base.dst_flags)
+                {
+                    self.register(src, base.src_name.as_deref(), base.src_flags);
+                    let idx = self.register(dst, base.dst_name.as_deref(), base.dst_flags);
+                    self.units[idx].owner_guid.get_or_insert_with(|| src.clone());
+                }
+            }
             EventKind::Damage { base, spell, adv, amount, overkill, raw } => {
                 self.on_damage(base, spell, adv.as_ref(), *amount, *overkill, raw, t_ms)
             }
@@ -777,7 +790,14 @@ impl PullBuilder {
         self.units
             .iter()
             .map(|u| {
-                if types::is_group(u.flags) {
+                let group_owned = u
+                    .owner_guid
+                    .as_ref()
+                    .and_then(|g| self.index_of.get(g))
+                    .is_some_and(|&i| types::is_group(self.units[i].flags));
+                if group_owned && !types::is_player_type(u.flags) {
+                    UnitKind::Pet
+                } else if types::is_group(u.flags) {
                     if types::is_pet_or_guardian(u.flags) {
                         UnitKind::Pet
                     } else {
