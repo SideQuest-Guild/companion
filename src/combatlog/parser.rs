@@ -562,6 +562,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_time_with_utc_offset() {
+        // The client's December 2026 format: three fraction digits and the UTC offset in hours.
+        let line = r#"12/14/2026 21:01:07.813-6  ENCOUNTER_START,1084,"Onyxia",9,40,249"#;
+        match parse_line(line) {
+            LineResult::Event(Event {
+                ts,
+                kind: EventKind::EncounterStart { encounter_id, .. },
+            }) => {
+                assert_eq!(encounter_id, 1084);
+                assert_eq!(ts.to_string(), "2026-12-14 21:01:07.813");
+            }
+            other => panic!("expected encounter start, got {other:?}"),
+        }
+        let east = r#"12/14/2026 21:01:07.813+10  ENCOUNTER_END,1084,"Onyxia",9,40,0,134358"#;
+        assert!(matches!(parse_line(east), LineResult::Event(_)));
+    }
+
+    #[test]
     fn parses_zone_change_with_quoted_name() {
         let line = r#"11/16/2026 22:58:27.3961  ZONE_CHANGE,33,"Shadowfang Keep",1"#;
         match parse_line(line) {
