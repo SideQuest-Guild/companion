@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.12.2 (2026-12-15)
+
+### Fixed
+
+- Companion keeps a boss pull open while WoW holds combat log lines back, instead of giving up after 35 seconds and losing the pull
+- A pull that starts after Companion opened mid-session knows its zone, so the site accepts it
+- A pull the site rejects is dropped instead of retried every minute forever
+
 ## v0.12.1 (2026-12-15)
 
 ### Fixed
