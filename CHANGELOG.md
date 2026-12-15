@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.13.0 (2026-12-15)
+
+### New
+
+- After each boss pull, Companion keeps the review's callouts ready for the SideQuest addon's in-game recap, and Overview lists every pull uploaded this session
+
+### Fixed
+
+- Credit summoned totems to their casters and distinguish upload from review completion
+
 ## v0.12.2 (2026-12-15)
 
 ### Fixed
