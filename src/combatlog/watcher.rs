@@ -347,6 +347,12 @@ async fn attempt_upload(req: UploadAttempt) {
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(60));
             }
+            Err(err @ ApiError::BadRequest(_)) => {
+                // The site will never take this summary: drop it rather than retry it every minute forever.
+                tracing::warn!("the site rejected a pull review, dropping it: {err:#}");
+                let _ = queue::remove(&req.queue_dir, &req.hash);
+                return;
+            }
             Err(err) => {
                 tracing::warn!("uploading pull review failed: {err:#}");
                 return;
