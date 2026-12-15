@@ -20,8 +20,11 @@ const SILENCE: chrono::Duration = chrono::Duration::seconds(30);
 /// after END) stays in the segment.
 const END_TAIL: chrono::Duration = chrono::Duration::seconds(2);
 /// Wall-clock backstop: if nothing has been fed for this long while a pull is open, close it even though
-/// log-time (which only moves forward on new events) never saw the gap.
-const WATCHDOG_WALL_TIMEOUT: Duration = Duration::from_secs(35);
+/// log-time (which only moves forward on new events) never saw the gap: WoW quit or crashed mid-pull.
+/// The client holds combat log lines back and writes them in bursts, sometimes more than a minute apart
+/// (December 2026: 35 s here closed a 12-minute Onyxia pull right after its `ENCOUNTER_START`), so this only
+/// catches a log that has really stopped.
+const WATCHDOG_WALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Wall-clock approximation of the 2s log-time tail: if nothing new has been fed this long after a pull's
 /// `END` was seen, close it rather than waiting indefinitely for another line that may never come. Slightly
 /// above [`END_TAIL`] to give poll-interval slack.
@@ -245,8 +248,10 @@ mod tests {
     fn watchdog_closes_when_file_stops_flushing() {
         let mut seg = Segmenter::new("0.9.0", "WoWCombatLog-test.txt");
         assert!(seg.feed(start("Boss", "11/16/2026 23:00:00.0000")).is_empty());
+        // A minute without a flush is WoW holding lines back, not a stopped log: the pull stays open.
+        assert!(seg.tick(Instant::now() + Duration::from_secs(90)).is_none());
         // no new lines ever arrive again; a long wall-clock gap must still close it.
-        let far_future = Instant::now() + Duration::from_secs(40);
+        let far_future = Instant::now() + WATCHDOG_WALL_TIMEOUT + Duration::from_secs(1);
         let closed = seg.tick(far_future);
         assert!(closed.is_some());
         assert!(!closed.unwrap().encounter.success);
