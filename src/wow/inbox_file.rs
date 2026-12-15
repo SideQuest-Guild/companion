@@ -13,6 +13,9 @@ use crate::config::atomic_write;
 const ADDON_DIR_NAME: &str = "SideQuest_Inbox";
 const TOC_FILE_NAME: &str = "SideQuest_Inbox.toc";
 const LUA_FILE_NAME: &str = "Inbox.lua";
+/// Listed in the `.toc` right after [`LUA_FILE_NAME`]; written by `crate::wow::pull_recap`, which shares
+/// [`ensure_addon_dir_and_toc`] with this module so either writer can create the folder first.
+pub(crate) const PULL_RECAP_LUA_FILE_NAME: &str = "PullRecap.lua";
 /// Used when the `SideQuest` addon's `.toc` is missing or has no readable `## Interface:` line.
 const FALLBACK_INTERFACE: &str = "16001";
 
@@ -25,14 +28,39 @@ pub struct InboxStatus {
 }
 
 /// The addon folder this module owns, under `flavor_dir/Interface/AddOns`.
-fn addon_dir(flavor_dir: &Path) -> std::path::PathBuf {
+pub(crate) fn addon_dir(flavor_dir: &Path) -> std::path::PathBuf {
     flavor_dir.join("Interface").join("AddOns").join(ADDON_DIR_NAME)
 }
 
+/// Creates `flavor_dir`'s `SideQuest_Inbox` folder if missing and rewrites its `.toc` only when its content
+/// would differ (e.g. the `SideQuest` addon's Interface line changed, or the folder predates `PullRecap.lua`
+/// being listed). The `.toc` always lists both `Inbox.lua` and `PullRecap.lua`, so if `Inbox.lua` itself
+/// doesn't exist yet (this is the first file either writer has ever staged here), stages an empty placeholder
+/// for it -- WoW won't load an addon whose `.toc` lists a missing file. Shared by this module's [`write`] and
+/// `pull_recap::write`, since either can run first.
+pub(crate) fn ensure_addon_dir_and_toc(flavor_dir: &Path) -> Result<std::path::PathBuf> {
+    let dir = addon_dir(flavor_dir);
+    let toc_path = dir.join(TOC_FILE_NAME);
+    let toc = render_toc(&interface_line(flavor_dir));
+    let toc_differs =
+        std::fs::read(&toc_path).ok().is_none_or(|existing| existing != toc.as_bytes());
+    if toc_differs {
+        atomic_write(&toc_path, toc.as_bytes()).context("writing SideQuest_Inbox.toc")?;
+    }
+    let lua_path = dir.join(LUA_FILE_NAME);
+    if !lua_path.exists() {
+        // The unix epoch is always a valid timestamp (infallible); any real import is newer and replaces it.
+        let epoch = DateTime::<Utc>::from_timestamp(0, 0).expect("unix epoch is a valid timestamp");
+        let stub = render_lua("", epoch, Utc::now());
+        atomic_write(&lua_path, stub.as_bytes()).context("writing a placeholder Inbox.lua")?;
+    }
+    Ok(dir)
+}
+
 /// Write (or refresh) `flavor_dir`'s `SideQuest_Inbox` addon folder per the inbox contract: creates the folder
-/// if missing, rewrites the `.toc` only when its content would differ (e.g. the `SideQuest` addon's Interface
-/// line changed), and always replaces `Inbox.lua` atomically. Refuses (without writing anything) an import
-/// whose `generated_at` is older than the one already staged; equal or newer is fine.
+/// if missing, rewrites the `.toc` only when its content would differ, and always replaces `Inbox.lua`
+/// atomically. Refuses (without writing anything) an import whose `generated_at` is older than the one
+/// already staged; equal or newer is fine.
 pub fn write(
     flavor_dir: &Path,
     payload: &str,
@@ -49,15 +77,7 @@ pub fn write(
         );
     }
 
-    let dir = addon_dir(flavor_dir);
-    let toc_path = dir.join(TOC_FILE_NAME);
-    let toc = render_toc(&interface_line(flavor_dir));
-    let toc_differs =
-        std::fs::read(&toc_path).ok().is_none_or(|existing| existing != toc.as_bytes());
-    if toc_differs {
-        atomic_write(&toc_path, toc.as_bytes()).context("writing SideQuest_Inbox.toc")?;
-    }
-
+    let dir = ensure_addon_dir_and_toc(flavor_dir)?;
     let lua = render_lua(payload, generated_at, staged_at);
     atomic_write(&dir.join(LUA_FILE_NAME), lua.as_bytes()).context("writing Inbox.lua")
 }
@@ -86,7 +106,8 @@ fn render_toc(interface: &str) -> String {
          ## Notes: Site data SideQuest Companion keeps here for the SideQuest addon. Managed by the companion.\n\
          ## Author: SideQuest Companion\n\
          ## Version: 1\n\
-         {LUA_FILE_NAME}\n"
+         {LUA_FILE_NAME}\n\
+         {PULL_RECAP_LUA_FILE_NAME}\n"
     )
 }
 
@@ -106,7 +127,7 @@ fn render_lua(payload: &str, generated_at: DateTime<Utc>, staged_at: DateTime<Ut
 
 /// Escapes a string for a Lua double-quoted literal: backslashes, quotes, newlines, carriage returns, and any
 /// other ASCII control character (the payload is base64 today, but this holds even if that ever changes).
-fn lua_escape(s: &str) -> String {
+pub(crate) fn lua_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -130,7 +151,7 @@ pub fn read_status(flavor_dir: &Path) -> Option<InboxStatus> {
 }
 
 /// Reads a `name = 123,` (or `name = 123`) line out of the file this module writes, no general Lua parsing.
-fn parse_field(text: &str, name: &str) -> Option<i64> {
+pub(crate) fn parse_field(text: &str, name: &str) -> Option<i64> {
     text.lines().find_map(|line| {
         let rest = line.trim().strip_prefix(name)?.trim_start();
         let rest = rest.strip_prefix('=')?.trim();
@@ -184,7 +205,8 @@ mod tests {
              ## Notes: Site data SideQuest Companion keeps here for the SideQuest addon. Managed by the companion.\n\
              ## Author: SideQuest Companion\n\
              ## Version: 1\n\
-             Inbox.lua\n"
+             Inbox.lua\n\
+             PullRecap.lua\n"
         );
         let lua =
             std::fs::read_to_string(dir.path().join("Interface/AddOns/SideQuest_Inbox/Inbox.lua"))

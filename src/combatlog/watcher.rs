@@ -18,8 +18,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::api::{self, ApiError};
 use crate::config;
-use crate::state::{CombatLogStatus, LastPullUpload};
-use crate::wow::discovery;
+use crate::state::{CombatLogStatus, PullReviewState, PullUpload};
+use crate::wow::{discovery, pull_recap};
 
 use super::parser::{self, LineResult};
 use super::queue;
@@ -31,6 +31,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const ROOT_RESCAN_INTERVAL: Duration = Duration::from_secs(30);
 const RETRY_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_UPLOAD_ATTEMPTS: u32 = 5;
+/// Per the contract: poll `GET /api/pulls/{id}` every 10s for up to 10 minutes until it's reviewed.
+const REVIEW_POLL_INTERVAL: Duration = Duration::from_secs(10);
+const REVIEW_POLL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// What the watcher needs from [`crate::state::Settings`] plus the current sync token; sent over a
 /// `watch` channel so the engine can push changes without the watcher polling settings itself.
@@ -48,7 +51,14 @@ pub struct WatcherConfig {
 #[derive(Debug, Clone)]
 pub enum WatcherEvent {
     CombatLog(CombatLogStatus),
-    PullUploaded(LastPullUpload),
+    PullUploaded(PullUpload),
+    /// The review poll for a previously-reported pull learned its attempt number and/or its review's
+    /// terminal status (or is still pending after a poll tick).
+    PullReviewUpdated {
+        id: String,
+        attempt: Option<i64>,
+        review_status: PullReviewState,
+    },
 }
 
 struct Watched {
@@ -107,7 +117,9 @@ pub async fn run(
     }
 }
 
-fn discover_logs_dirs(cfg: &WatcherConfig) -> Vec<PathBuf> {
+/// Every installed flavor's base directory (not its `Logs` subfolder), deduplicated. Used both to find combat
+/// logs and as the set of `SideQuest_Inbox` folders a finished pull's recap gets written into.
+fn installed_flavor_dirs(cfg: &WatcherConfig) -> Vec<PathBuf> {
     let mut roots = cfg.wow_roots.clone();
     if cfg.auto_detect {
         roots.extend(discovery::detected_roots());
@@ -117,13 +129,16 @@ fn discover_logs_dirs(cfg: &WatcherConfig) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for root in roots {
         for flavor in discovery::find_flavor_dirs(&root) {
-            let logs = flavor.join("Logs");
-            if seen.insert(logs.clone()) {
-                dirs.push(logs);
+            if seen.insert(flavor.clone()) {
+                dirs.push(flavor);
             }
         }
     }
     dirs
+}
+
+fn discover_logs_dirs(cfg: &WatcherConfig) -> Vec<PathBuf> {
+    installed_flavor_dirs(cfg).into_iter().map(|flavor| flavor.join("Logs")).collect()
 }
 
 fn rescan(watched: &mut HashMap<PathBuf, Watched>, cfg: &WatcherConfig) {
@@ -256,6 +271,7 @@ fn handle_closed_pull(
         success: pull.encounter.success,
         encounter_name: pull.encounter.name,
         boss_hp_pct_end: pull.boss_hp_pct_end,
+        flavor_dirs: installed_flavor_dirs(cfg),
     }));
 }
 
@@ -292,6 +308,7 @@ async fn sweep_queue(
             success: summary.encounter.success,
             encounter_name: summary.encounter.name,
             boss_hp_pct_end: summary.boss_hp_pct_end,
+            flavor_dirs: installed_flavor_dirs(cfg),
         }));
     }
 }
@@ -308,6 +325,8 @@ struct UploadAttempt {
     success: bool,
     encounter_name: String,
     boss_hp_pct_end: Option<f64>,
+    /// Every installed flavor's base dir, so the recap can be written to each once the review finishes.
+    flavor_dirs: Vec<PathBuf>,
 }
 
 /// Tries the upload with capped exponential backoff on network/5xx errors; gives up (leaving the pull
@@ -324,14 +343,17 @@ async fn attempt_upload(req: UploadAttempt) {
                 if let Err(err) = config::save_state(&sync_state) {
                     tracing::warn!("saving pull dedupe state: {err:#}");
                 }
-                let last_pull = LastPullUpload {
+                let pull_upload = PullUpload {
+                    id: resp.id.clone(),
                     success: req.success,
                     encounter_name: req.encounter_name.clone(),
                     boss_hp_pct_end: req.boss_hp_pct_end.map(|p| (p * 10.0).round() as i32),
+                    attempt: None,
                     uploaded_at: Utc::now(),
                     url: resp.url,
+                    review_status: PullReviewState::Pending,
                 };
-                let _ = req.events_tx.send(WatcherEvent::PullUploaded(last_pull));
+                let _ = req.events_tx.send(WatcherEvent::PullUploaded(pull_upload));
                 if req.notify {
                     let label = if req.success { "Kill" } else { "Wipe" };
                     crate::notifications::notify(
@@ -339,6 +361,13 @@ async fn attempt_upload(req: UploadAttempt) {
                         &format!("{label} · {} — pull uploaded", req.encounter_name),
                     );
                 }
+                spawn_review_poll(
+                    req.client.clone(),
+                    req.site_url.clone(),
+                    resp.id,
+                    req.flavor_dirs.clone(),
+                    req.events_tx.clone(),
+                );
                 return;
             }
             Err(ApiError::Network(_, _) | ApiError::Timeout(_) | ApiError::Server(_, _))
@@ -365,4 +394,117 @@ fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(data)?;
     encoder.finish()
+}
+
+/// Per the contract: poll the pull until its review finishes, then write `PullRecap.lua` into every
+/// installed flavor's `SideQuest_Inbox` folder. Runs independently of `attempt_upload`'s retry loop -- once
+/// the upload succeeds (new or duplicate), the id is permanent regardless of what happens next.
+fn spawn_review_poll(
+    client: Client,
+    site_url: String,
+    id: String,
+    flavor_dirs: Vec<PathBuf>,
+    events_tx: mpsc::UnboundedSender<WatcherEvent>,
+) {
+    tokio::spawn(async move {
+        let detail = match api::poll_pull_until_reviewed(
+            &client,
+            &site_url,
+            &id,
+            REVIEW_POLL_INTERVAL,
+            REVIEW_POLL_TIMEOUT,
+        )
+        .await
+        {
+            Ok(detail) => detail,
+            Err(err) => {
+                tracing::warn!("polling pull {id}'s review: {err:#}");
+                return;
+            }
+        };
+
+        let review_status = match detail.review_status {
+            api::PullReviewStatus::Pending => {
+                tracing::warn!(
+                    "pull {id}'s review is still pending after {:?}; not writing a recap",
+                    REVIEW_POLL_TIMEOUT
+                );
+                let _ = events_tx.send(WatcherEvent::PullReviewUpdated {
+                    id,
+                    attempt: Some(detail.attempt),
+                    review_status: PullReviewState::Pending,
+                });
+                return;
+            }
+            api::PullReviewStatus::Done => PullReviewState::Done,
+            api::PullReviewStatus::Failed => PullReviewState::Failed,
+            api::PullReviewStatus::Skipped => PullReviewState::Skipped,
+        };
+        let _ = events_tx.send(WatcherEvent::PullReviewUpdated {
+            id: id.clone(),
+            attempt: Some(detail.attempt),
+            review_status,
+        });
+
+        let recap = build_recap(&detail);
+        for flavor_dir in &flavor_dirs {
+            if let Err(err) = pull_recap::write(flavor_dir, &recap) {
+                tracing::warn!("writing pull recap into {}: {err:#}", flavor_dir.display());
+            }
+        }
+    });
+}
+
+/// Builds the in-game recap from a finished `PullDetail`: `review.analysis.callouts` when there's an
+/// analysis, else one death-only line per `summary.deaths` so the addon still has something.
+fn build_recap(detail: &api::PullDetail) -> pull_recap::PullRecap {
+    let lines = match detail.review.as_ref().and_then(|r| r.analysis.as_ref()) {
+        Some(analysis) => analysis
+            .callouts
+            .iter()
+            .map(|c| pull_recap::RecapLine {
+                kind: c.kind.clone(),
+                name: c.name.clone(),
+                text: c.text.clone(),
+            })
+            .collect(),
+        None => detail
+            .summary
+            .deaths
+            .iter()
+            .map(|death| {
+                let name = detail
+                    .summary
+                    .units
+                    .get(death.unit)
+                    .map(|u| u.name.clone())
+                    .unwrap_or_else(|| "Someone".to_owned());
+                let spell = death
+                    .killing_blow
+                    .as_ref()
+                    .map(|kb| kb.spell.clone())
+                    .unwrap_or_else(|| "something".to_owned());
+                let text = format!("{name} died to {spell} at {}", format_mmss(death.t));
+                pull_recap::RecapLine { kind: "death".to_owned(), name, text }
+            })
+            .collect(),
+    };
+    pull_recap::PullRecap {
+        id: detail.id.clone(),
+        url: detail.url.clone(),
+        encounter: detail.encounter_name.clone(),
+        attempt: detail.attempt,
+        success: detail.success,
+        boss_hp_pct: if detail.success { None } else { detail.boss_hp_pct_end },
+        fight_s: detail.fight_ms / 1000,
+        started_at: detail.started_at,
+        headline: detail.review.as_ref().and_then(|r| r.headline.clone()),
+        lines,
+    }
+}
+
+/// Formats milliseconds from `ENCOUNTER_START` as `m:ss`, e.g. `4:26`.
+fn format_mmss(ms: i64) -> String {
+    let total_secs = ms.max(0) / 1000;
+    format!("{}:{:02}", total_secs / 60, total_secs % 60)
 }

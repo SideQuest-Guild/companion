@@ -1,6 +1,8 @@
 //! Talks to the sidequest-guild.com API: uploads `SQX1:` exports, tests the sync token, and fetches the staged
 //! `SQI1:` game import. Mirrors `../addon/uploader/src/sidequest_sync/upload.py`'s error handling.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode};
@@ -337,6 +339,117 @@ pub async fn upload_pull(
         .await
         .map_err(|err| map_send_error(site, err))?;
     handle_response(site, resp).await
+}
+
+fn pull_url(site: &str, id: &str) -> String {
+    format!("{}/api/pulls/{}", site.trim_end_matches('/'), id)
+}
+
+/// `Pull.review_status`: whether the bot has posted a review yet; mirrors the site's `ReviewStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullReviewStatus {
+    Pending,
+    Done,
+    Failed,
+    Skipped,
+}
+
+/// `PullDetail.review`, just the fields the after-pull recap needs.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PullDetailReview {
+    pub headline: Option<String>,
+    #[serde(default)]
+    pub analysis: Option<PullDetailAnalysis>,
+}
+
+/// `Review.analysis`, just the callouts the recap turns into lines.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PullDetailAnalysis {
+    pub callouts: Vec<PullDetailCallout>,
+}
+
+/// `PullAnalysis.callouts[]`, just the fields the recap's lines need.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PullDetailCallout {
+    pub kind: String,
+    pub name: String,
+    pub text: String,
+}
+
+/// `PullSummary.units[]`, just the field the deaths-only fallback recap needs.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PullDetailUnit {
+    pub name: String,
+}
+
+/// `PullSummary.deaths[].killing_blow`, just the field the deaths-only fallback recap needs.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PullDetailKillingBlow {
+    pub spell: String,
+}
+
+/// `PullSummary.deaths[]`, just the fields the deaths-only fallback recap needs.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PullDetailDeath {
+    pub unit: usize,
+    pub t: i64,
+    pub killing_blow: Option<PullDetailKillingBlow>,
+}
+
+/// `PullDetail.summary`, just the fields the deaths-only fallback recap needs.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PullDetailSummary {
+    #[serde(default)]
+    pub units: Vec<PullDetailUnit>,
+    #[serde(default)]
+    pub deaths: Vec<PullDetailDeath>,
+}
+
+/// Response for `GET {site}/api/pulls/{id}` (public, no auth, unguessable id): just the fields the after-pull
+/// recap needs, not the full page payload.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PullDetail {
+    pub id: String,
+    pub url: String,
+    pub encounter_name: String,
+    pub success: bool,
+    pub boss_hp_pct_end: Option<f64>,
+    pub fight_ms: i64,
+    pub started_at: DateTime<Utc>,
+    pub attempt: i64,
+    pub review_status: PullReviewStatus,
+    pub summary: PullDetailSummary,
+    pub review: Option<PullDetailReview>,
+}
+
+/// `GET {site}/api/pulls/{id}`: public, no auth, the id is unguessable. 404 if the id doesn't exist.
+pub async fn get_pull(client: &Client, site: &str, id: &str) -> Result<PullDetail, ApiError> {
+    let resp =
+        client.get(pull_url(site, id)).send().await.map_err(|err| map_send_error(site, err))?;
+    handle_response(site, resp).await
+}
+
+/// Polls `GET {site}/api/pulls/{id}` every `interval` until `review_status` is no longer `Pending`, or
+/// `timeout` has elapsed since the first call -- whichever comes first. Always returns the last response it
+/// got (even a still-`Pending` one on timeout); only a request error short-circuits it.
+pub async fn poll_pull_until_reviewed(
+    client: &Client,
+    site: &str,
+    id: &str,
+    interval: Duration,
+    timeout: Duration,
+) -> Result<PullDetail, ApiError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let detail = get_pull(client, site, id).await?;
+        if detail.review_status != PullReviewStatus::Pending
+            || tokio::time::Instant::now() >= deadline
+        {
+            return Ok(detail);
+        }
+        tokio::time::sleep(interval).await;
+    }
 }
 
 /// `GET {site}/api/epgp/standings` with the sync token (accepts session or sync token on the site).
@@ -1231,6 +1344,133 @@ mod tests {
         let err = upload_pull(&client().unwrap(), &server.uri(), "sqs_test", b"x".to_vec())
             .await
             .unwrap_err();
+        assert!(matches!(err, ApiError::Server(500, _)));
+    }
+
+    fn pull_detail_json(id: &str, review_status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "url": format!("https://sidequest-guild.com/pulls/pull/?id={id}"),
+            "zone": "Onyxia's Lair",
+            "encounter_name": "Onyxia",
+            "success": false,
+            "boss_hp_pct_end": 36.6,
+            "fight_ms": 713071,
+            "started_at": "2026-12-15T03:38:57.515000Z",
+            "attempt": 5,
+            "night_id": "night1",
+            "uploaded_by": "Coffee",
+            "prev_id": null,
+            "next_id": null,
+            "softres_sheet_id": null,
+            "summary": {"units": [], "deaths": []},
+            "review": null,
+            "review_status": review_status,
+        })
+    }
+
+    #[tokio::test]
+    async fn get_pull_parses_a_pending_review() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/pulls/abc123"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(pull_detail_json("abc123", "pending")),
+            )
+            .mount(&server)
+            .await;
+
+        let detail = get_pull(&client().unwrap(), &server.uri(), "abc123").await.unwrap();
+        assert_eq!(detail.review_status, PullReviewStatus::Pending);
+        assert_eq!(detail.attempt, 5);
+        assert_eq!(detail.encounter_name, "Onyxia");
+    }
+
+    #[tokio::test]
+    async fn get_pull_maps_404_to_not_found() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/pulls/missing"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let err = get_pull(&client().unwrap(), &server.uri(), "missing").await.unwrap_err();
+        assert!(matches!(err, ApiError::NotFound));
+    }
+
+    #[tokio::test]
+    async fn poll_pull_until_reviewed_stops_as_soon_as_the_status_leaves_pending() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/pulls/abc123"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(pull_detail_json("abc123", "pending")),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/pulls/abc123"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(pull_detail_json("abc123", "done")),
+            )
+            .mount(&server)
+            .await;
+
+        let detail = poll_pull_until_reviewed(
+            &client().unwrap(),
+            &server.uri(),
+            "abc123",
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.review_status, PullReviewStatus::Done);
+    }
+
+    #[tokio::test]
+    async fn poll_pull_until_reviewed_gives_up_at_the_timeout_and_returns_the_pending_detail() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/pulls/abc123"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(pull_detail_json("abc123", "pending")),
+            )
+            .mount(&server)
+            .await;
+
+        let detail = poll_pull_until_reviewed(
+            &client().unwrap(),
+            &server.uri(),
+            "abc123",
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.review_status, PullReviewStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn poll_pull_until_reviewed_propagates_a_request_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/pulls/abc123"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let err = poll_pull_until_reviewed(
+            &client().unwrap(),
+            &server.uri(),
+            "abc123",
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, ApiError::Server(500, _)));
     }
 

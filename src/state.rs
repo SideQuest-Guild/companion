@@ -153,8 +153,8 @@ pub struct Snapshot {
     pub app_version: String,
     /// After-pull review: whether the companion found WoW's combat log and is watching it.
     pub combat_log: CombatLogStatus,
-    /// The most recent pull uploaded for review, if any since this run started.
-    pub last_pull: Option<LastPullUpload>,
+    /// Pulls this companion uploaded for review this run, newest first, capped to [`MAX_RECENT_PULLS`].
+    pub pulls: Vec<PullUpload>,
     /// Members-only app downloads this signed-in member can access (the website's generic "private apps"
     /// feature; nothing here names a specific product). Empty means none, not an error -- an older site or
     /// the feature switched off both look the same.
@@ -175,15 +175,33 @@ pub enum CombatLogStatus {
     },
 }
 
-/// The last boss pull uploaded for after-pull review, shown on Overview with a link to open it.
+/// Overview keeps at most this many of the pulls this run has uploaded, newest first.
+pub const MAX_RECENT_PULLS: usize = 20;
+
+/// One boss pull this companion uploaded for after-pull review this run, shown on Overview with a link to
+/// open it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LastPullUpload {
+pub struct PullUpload {
+    pub id: String,
     pub success: bool,
     pub encounter_name: String,
     /// Tenths of a percent (421 = 42.1%); `None` on a kill or when unknown.
     pub boss_hp_pct_end: Option<i32>,
+    /// 1-based attempt number for this encounter tonight; `None` until the first review poll succeeds.
+    pub attempt: Option<i64>,
     pub uploaded_at: DateTime<Utc>,
     pub url: String,
+    pub review_status: PullReviewState,
+}
+
+/// `PullUpload::review_status`: whether the bot has posted an AI review of the pull yet, mirroring the
+/// site's `Pull.review_status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullReviewState {
+    Pending,
+    Done,
+    Failed,
+    Skipped,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

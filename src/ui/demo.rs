@@ -299,13 +299,28 @@ pub fn snapshot() -> Snapshot {
         notices: Vec::new(),
         app_version: "0.1.0-demo".into(),
         combat_log: CombatLogStatus::Watching { log_file: "WoWCombatLog-121126_201500.txt".into() },
-        last_pull: Some(LastPullUpload {
-            success: false,
-            encounter_name: "Ancient of Decay".into(),
-            boss_hp_pct_end: Some(421),
-            uploaded_at: now - Duration::minutes(6),
-            url: "https://sidequest-guild.com/pulls/pull/?id=demo".into(),
-        }),
+        pulls: vec![
+            PullUpload {
+                id: "demo2".into(),
+                success: false,
+                encounter_name: "Ancient of Decay".into(),
+                boss_hp_pct_end: Some(421),
+                attempt: Some(7),
+                uploaded_at: now - Duration::minutes(6),
+                url: "https://sidequest-guild.com/pulls/pull/?id=demo2".into(),
+                review_status: PullReviewState::Done,
+            },
+            PullUpload {
+                id: "demo1".into(),
+                success: false,
+                encounter_name: "Ancient of Decay".into(),
+                boss_hp_pct_end: Some(580),
+                attempt: Some(6),
+                uploaded_at: now - Duration::minutes(19),
+                url: "https://sidequest-guild.com/pulls/pull/?id=demo1".into(),
+                review_status: PullReviewState::Pending,
+            },
+        ],
         private_apps,
     }
 }

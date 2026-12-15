@@ -9,8 +9,8 @@ use gpui_kit::{Div, IntoElement, ParentElement as _, Styled as _, div};
 use crate::engine::EngineHandle;
 use crate::release::{self, VersionStatus};
 use crate::state::{
-    Account, CombatLogStatus, Command, Flavor, InstalledAddon, PendingCounts, ReleaseCheck,
-    Snapshot, SyncPhase, TokenState,
+    Account, CombatLogStatus, Command, Flavor, InstalledAddon, PendingCounts, PullReviewState,
+    PullUpload, ReleaseCheck, Snapshot, SyncPhase, TokenState,
 };
 use crate::ui::addon_widgets;
 use crate::ui::format::{ago, clock, event_kind_label, until, weekday};
@@ -162,41 +162,68 @@ fn pull_review_chamber(snapshot: &Snapshot) -> Div {
         );
     }
 
-    body = match &snapshot.last_pull {
-        Some(pull) => {
-            let outcome = if pull.success { "Kill" } else { "Wipe" };
-            let hp = pull.boss_hp_pct_end.map(|p| format!("{:.1}%", f64::from(p) / 10.0));
-            let meta = match hp {
-                Some(hp) if !pull.success => {
-                    format!("{outcome} \u{b7} {} \u{b7} {hp}", pull.encounter_name)
-                }
-                _ => format!("{outcome} \u{b7} {}", pull.encounter_name),
-            };
-            let url = pull.url.clone();
-            body.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_sm().text_color(palette::ink()).child(meta))
-                            .child(freshness_line(format!("Uploaded {}", ago(pull.uploaded_at)))),
-                    )
-                    .child(Button::new("open-last-pull").ghost().label("Open review").on_click(
-                        move |_, _, _| {
-                            let _ = open::that(&url);
-                        },
-                    )),
-            )
+    body = if snapshot.pulls.is_empty() {
+        body.child(empty_state("No pull reviews uploaded yet this session."))
+    } else {
+        let mut list = div().flex().flex_col().gap_2();
+        for pull in &snapshot.pulls {
+            list = list.child(pull_row(pull));
         }
-        None => body.child(empty_state("No pull reviews uploaded yet this session.")),
+        body.child(list)
     };
 
     chamber_with("After-Pull Review", body)
+}
+
+fn pull_row(pull: &PullUpload) -> Div {
+    let outcome = if pull.success { "Kill" } else { "Wipe" };
+    let hp = pull.boss_hp_pct_end.map(|p| format!("{:.1}%", f64::from(p) / 10.0));
+    let meta = match hp {
+        Some(hp) if !pull.success => {
+            format!("{outcome} \u{b7} {} \u{b7} {hp}", pull.encounter_name)
+        }
+        _ => format!("{outcome} \u{b7} {}", pull.encounter_name),
+    };
+    let attempt = pull
+        .attempt
+        .map(|a| format!("Attempt {a}"))
+        .unwrap_or_else(|| "Attempt pending".to_owned());
+    let (status_text, status_tone) = review_status_tag(pull.review_status);
+    let url = pull.url.clone();
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().text_color(palette::ink()).child(meta))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(freshness_line(format!("Uploaded {}", ago(pull.uploaded_at))))
+                        .child(div().text_xs().text_color(palette::mist2()).child(attempt))
+                        .child(state_tag(status_text, status_tone)),
+                ),
+        )
+        .child(Button::new(format!("open-pull-{}", pull.id)).ghost().label("Open review").on_click(
+            move |_, _, _| {
+                let _ = open::that(&url);
+            },
+        ))
+}
+
+fn review_status_tag(status: PullReviewState) -> (&'static str, Tone) {
+    match status {
+        PullReviewState::Pending => ("Review pending", Tone::Neutral),
+        PullReviewState::Done => ("Reviewed", Tone::Good),
+        PullReviewState::Failed => ("Review failed", Tone::Warn),
+        PullReviewState::Skipped => ("Review skipped", Tone::Neutral),
+    }
 }
 
 fn account_row(flavor: &Flavor, account: &Account, wow_running: bool) -> Div {

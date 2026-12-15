@@ -18,8 +18,8 @@ use crate::release::{self, VersionStatus};
 use crate::state::{
     Account, AccountState, AddonInstall, AddonPackage, CombatLogStatus, Command, ConnectionState,
     Drive, DriveLeader, DriveRecruitRow, EventsState, GuildData, HistoryEntry, HistoryKind,
-    InstalledAddon, LastPullUpload, LoginState, Member, NewsItem, Notice, NoticeLevel, Outcome,
-    PrivateApp, PrivateAppAsset, PrivateAppDownload, PrivateAppRelease, ReminderScope,
+    InstalledAddon, LoginState, Member, NewsItem, Notice, NoticeLevel, Outcome, PrivateApp,
+    PrivateAppAsset, PrivateAppDownload, PrivateAppRelease, PullUpload, ReminderScope,
     RosterCharacter, RosterMember, Settings, SiteEvent, Snapshot, Standings, StandingsRow,
     SyncPhase, SyncStatus, TokenState, WowInstall,
 };
@@ -234,7 +234,8 @@ struct Engine {
     /// Pushes config to the combat log watcher task whenever settings or the token change.
     combatlog_config_tx: watch::Sender<WatcherConfig>,
     combat_log: CombatLogStatus,
-    last_pull: Option<LastPullUpload>,
+    /// Pulls this run has uploaded for review, newest first, capped to [`crate::state::MAX_RECENT_PULLS`].
+    pulls: Vec<PullUpload>,
 }
 
 impl Engine {
@@ -298,7 +299,7 @@ impl Engine {
             next_account_check: None,
             combatlog_config_tx,
             combat_log: CombatLogStatus::default(),
-            last_pull: None,
+            pulls: Vec::new(),
         }
     }
 
@@ -1796,7 +1797,18 @@ impl Engine {
     fn handle_combatlog_event(&mut self, event: WatcherEvent) {
         match event {
             WatcherEvent::CombatLog(status) => self.combat_log = status,
-            WatcherEvent::PullUploaded(pull) => self.last_pull = Some(pull),
+            WatcherEvent::PullUploaded(pull) => {
+                self.pulls.insert(0, pull);
+                self.pulls.truncate(crate::state::MAX_RECENT_PULLS);
+            }
+            WatcherEvent::PullReviewUpdated { id, attempt, review_status } => {
+                if let Some(entry) = self.pulls.iter_mut().find(|p| p.id == id) {
+                    if attempt.is_some() {
+                        entry.attempt = attempt;
+                    }
+                    entry.review_status = review_status;
+                }
+            }
         }
         self.publish();
     }
@@ -1826,7 +1838,7 @@ impl Engine {
             notices: self.notices.clone(),
             app_version: self.app_version.clone(),
             combat_log: self.combat_log.clone(),
-            last_pull: self.last_pull.clone(),
+            pulls: self.pulls.clone(),
             private_apps: self.private_apps.clone(),
         };
         match self.state.write() {
