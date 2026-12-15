@@ -53,12 +53,17 @@ pub fn parse_line(line: &str) -> LineResult {
 }
 
 /// `"<date> <time>  payload"`, tolerant of any run of whitespace between the three parts.
+///
+/// Since December 2026 the client ends the time with the machine's UTC offset in hours
+/// (`12/14/2026 20:14:49.171-6`). It's dropped: the log is written on the machine the companion runs on, and the
+/// segmenter already reads every time in that machine's zone.
 fn split_line(line: &str) -> Option<(NaiveDateTime, &str)> {
     let ws1 = line.find(char::is_whitespace)?;
     let date = &line[..ws1];
     let after = line[ws1..].trim_start();
     let ws2 = after.find(char::is_whitespace)?;
     let time = &after[..ws2];
+    let time = time.find(['+', '-']).map_or(time, |sign| &time[..sign]);
     let payload = after[ws2..].trim_start();
     let ts =
         NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%m/%d/%Y %H:%M:%S%.f").ok()?;
