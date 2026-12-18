@@ -190,6 +190,10 @@ pub struct PullSummary {
     pub tracks: Tracks,
     pub deaths: Vec<Death>,
     pub damage_taken: Vec<DamageTaken>,
+    /// Individual incoming player hits, for the survivor timeline. `None`/absent on pulls recorded before
+    /// this field existed; always populated (possibly with zero hits) on pulls recorded since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damage_hits: Option<DamageHits>,
     pub debuffs: Vec<DebuffUptime>,
     pub enemy_casts: Vec<EnemyCast>,
     pub interrupts: Vec<Interrupt>,
@@ -297,6 +301,26 @@ pub struct DamageTaken {
     pub spell: String,
     pub source_npc_id: Option<u64>,
     pub hits: u32,
+    pub amount: i64,
+}
+
+/// The individual-hit companion to `damage_taken`'s per-spell aggregates: up to 4096 of the hardest positive
+/// incoming hits recorded on group members during the pull, ordered chronologically.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DamageHits {
+    /// Count of all qualifying hits seen before the retention cap truncated `hits`; can exceed `hits.len()`.
+    pub total: u64,
+    pub hits: Vec<DamageHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DamageHit {
+    pub t: u64,
+    pub unit: usize,
+    /// `None` when the log didn't carry a source GUID for the hit (e.g. environmental damage).
+    pub source: Option<usize>,
+    pub spell_id: u64,
+    pub spell: String,
     pub amount: i64,
 }
 

@@ -109,9 +109,11 @@ to the replay. The [pull list](https://sidequest-guild.com/pulls/) and Discord p
 
 **What's uploaded:** only a summary built from the fight between `ENCOUNTER_START` and `ENCOUNTER_END` --
 positions, health, deaths, damage taken, debuffs, enemy casts, interrupts and dispels -- never the raw combat log
-file, and never anything from outside a boss pull (trash, downtime between pulls, or your General chat). Turn it
-off any time with **Upload boss pulls for review** in Settings → Sync (on by default). Turn on **Notify when a
-boss pull uploads** there for a desktop notification.
+file, and never anything from outside a boss pull (trash, downtime between pulls, or your General chat). The
+summary also keeps the hardest individual hits taken by players across the whole pull (up to 4096 total, not
+per survivor, oldest first) so the review timeline can show exactly what landed and when, not just per-spell
+totals. Turn it off any time with **Upload boss pulls for review** in Settings → Sync (on by default). Turn on
+**Notify when a boss pull uploads** there for a desktop notification.
 
 **Turning on Advanced Combat Logging:** the review needs positions and health, which only Advanced Combat Logging
 records. Type `/combatlog` in game, or turn it on for good under **Options → Network → Advanced Combat Logging**.

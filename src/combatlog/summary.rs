@@ -2,15 +2,16 @@
 //! fight's raw lines: every event updates small running per-unit accumulators, and the few row lists
 //! (deaths, casts, interrupts, ...) are capped per the contract as they're collected.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 
 use super::parser::{npc_id_from_guid, player_short_name};
 use super::types::{
-    self, Advanced, Base, DamageTaken, Death, DebuffUptime, Dispel, Encounter, EnemyCast, Event,
-    EventKind, Interrupt, KillingBlow, Logger, PullSummary, RecapRow, Source, TrackRow, Tracks,
-    Unit, UnitKind, UnitTotals,
+    self, Advanced, Base, DamageHit, DamageHits, DamageTaken, Death, DebuffUptime, Dispel,
+    Encounter, EnemyCast, Event, EventKind, Interrupt, KillingBlow, Logger, PullSummary, RecapRow,
+    Source, TrackRow, Tracks, Unit, UnitKind, UnitTotals,
 };
 
 const TRACK_STEP_MS: u64 = 500;
@@ -20,6 +21,9 @@ const RECAP_MAX_ROWS: usize = 15;
 const RECAP_BUFFER_CAP: usize = 64;
 const ENEMY_CAST_CAP: usize = 2000;
 const NPC_CAP: usize = 40;
+/// Hardest-hits retention cap for `damage_hits`: generous enough to cover any real pull's incoming hits,
+/// small enough to bound memory and upload size regardless of fight length.
+const DAMAGE_HIT_CAP: usize = 4096;
 /// `SWING_DAMAGE` / `SWING_DAMAGE_LANDED` twins land within ~0.11s of each other per the verified doc; 250ms
 /// gives slack without risking pairing unrelated hits of the same amount.
 const SWING_TWIN_WINDOW_MS: i64 = 250;
@@ -55,6 +59,32 @@ struct OpenDebuff {
     applied_at_ms: u64,
     count: u32,
     uptime_ms: u64,
+}
+
+/// One retained candidate in the `damage_hits` min-heap, ordered by `amount` (ties broken by arrival order
+/// so the heap behaves like a stable bounded top-K). `hit`'s `unit`/`source` are old (pre-remap) indices.
+#[derive(Clone)]
+struct HitEntry {
+    amount: i64,
+    seq: u64,
+    hit: DamageHit,
+}
+
+impl PartialEq for HitEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.amount == other.amount && self.seq == other.seq
+    }
+}
+impl Eq for HitEntry {}
+impl PartialOrd for HitEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for HitEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.amount.cmp(&other.amount).then(self.seq.cmp(&other.seq))
+    }
 }
 
 /// Streaming builder: one per open encounter. `on_event` is called for every event inside the segment
@@ -93,6 +123,9 @@ pub struct PullBuilder {
     dispels: Vec<Dispel>,
 
     recent_swings: Vec<(i64, Option<String>, Option<String>, i64)>, // (ms, src, dst, amount)
+
+    damage_hits_total: u64,
+    damage_hits_heap: BinaryHeap<Reverse<HitEntry>>,
 
     events_parsed: u64,
 }
@@ -143,6 +176,8 @@ impl PullBuilder {
             interrupts: Vec::new(),
             dispels: Vec::new(),
             recent_swings: Vec::new(),
+            damage_hits_total: 0,
+            damage_hits_heap: BinaryHeap::new(),
             events_parsed: 0,
         }
     }
@@ -434,6 +469,9 @@ impl PullBuilder {
                         hp_pct,
                     },
                 );
+                if amount > 0 && types::is_player_type(self.units[dst].flags) {
+                    self.record_damage_hit(dst, src_idx, spell.id, &spell.name, amount, t_ms);
+                }
                 let src_group = src_idx.is_some_and(|i| types::is_group(self.units[i].flags));
                 if !src_group {
                     let key = (dst, spell.id);
@@ -458,6 +496,40 @@ impl PullBuilder {
         if buf.len() > RECAP_BUFFER_CAP {
             buf.remove(0);
         }
+    }
+
+    /// Record one positive incoming hit for `damage_hits`: always counts toward `total`, and is kept in the
+    /// bounded top-`DAMAGE_HIT_CAP` min-heap only if it's among the hardest seen so far. `unit`/`source` are
+    /// old (pre-remap) indices, fixed up in [`PullBuilder::finish`]. `total` doubles as the insertion
+    /// sequence (both need a per-hit monotonic counter, so one counter serves both); a rejected candidate's
+    /// spell name is never cloned.
+    fn record_damage_hit(
+        &mut self,
+        unit: usize,
+        source: Option<usize>,
+        spell_id: u64,
+        spell_name: &str,
+        amount: i64,
+        t_ms: i64,
+    ) {
+        let seq = self.damage_hits_total;
+        self.damage_hits_total += 1;
+        if self.damage_hits_heap.len() >= DAMAGE_HIT_CAP {
+            let keep = self.damage_hits_heap.peek().is_some_and(|Reverse(e)| amount > e.amount);
+            if !keep {
+                return;
+            }
+            self.damage_hits_heap.pop();
+        }
+        let hit = DamageHit {
+            t: t_ms.max(0) as u64,
+            unit,
+            source,
+            spell_id,
+            spell: spell_name.to_owned(),
+            amount,
+        };
+        self.damage_hits_heap.push(Reverse(HitEntry { amount, seq, hit }));
     }
 
     fn on_heal(
@@ -684,6 +756,24 @@ impl PullBuilder {
             })
             .collect();
 
+        let mut damage_hits: Vec<(u64, DamageHit)> = self
+            .damage_hits_heap
+            .into_iter()
+            .filter_map(|Reverse(entry)| {
+                let mut hit = entry.hit;
+                hit.unit = old_to_new[hit.unit]?;
+                hit.source = hit.source.and_then(|s| old_to_new[s]);
+                Some((entry.seq, hit))
+            })
+            .collect();
+        // Sort by time, falling back to arrival order for same-millisecond hits: the heap's own iteration
+        // order isn't chronological, so a `t`-only sort would leave equal-time ties in arbitrary order.
+        damage_hits.sort_by_key(|(seq, h)| (h.t, *seq));
+        let damage_hits = DamageHits {
+            total: self.damage_hits_total,
+            hits: damage_hits.into_iter().map(|(_, h)| h).collect(),
+        };
+
         let enemy_casts: Vec<EnemyCast> = self
             .enemy_casts
             .into_iter()
@@ -769,6 +859,7 @@ impl PullBuilder {
             tracks: Tracks { step_ms: TRACK_STEP_MS, units: tracks_units },
             deaths,
             damage_taken,
+            damage_hits: Some(damage_hits),
             debuffs,
             enemy_casts,
             interrupts,
@@ -883,5 +974,185 @@ fn local_to_utc(tz: &chrono::Local, naive: NaiveDateTime) -> DateTime<Utc> {
         LocalResult::Single(dt) => dt.with_timezone(&Utc),
         LocalResult::Ambiguous(a, _) => a.with_timezone(&Utc),
         LocalResult::None => Utc.from_utc_datetime(&naive),
+    }
+}
+
+#[cfg(test)]
+mod damage_hits_tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use types::flags;
+
+    const PLAYER_FLAGS: u32 = flags::MINE | flags::TYPE_PLAYER;
+
+    fn ts(ms: i64) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 1, 1).unwrap().and_hms_opt(20, 0, 0).unwrap()
+            + chrono::Duration::milliseconds(ms)
+    }
+
+    fn builder() -> PullBuilder {
+        PullBuilder::new(
+            "1.0.0".to_owned(),
+            "log.txt".to_owned(),
+            Some("Test Zone".to_owned()),
+            ts(0),
+            EncounterInfo { id: 1, name: "Boss".to_owned(), difficulty: 1, group_size: 1, instance_id: 1 },
+        )
+    }
+
+    fn finish(b: PullBuilder) -> PullSummary {
+        b.finish(&chrono::Local, true, 10_000, ts(10_000))
+    }
+
+    /// Incoming hit on an arbitrary unit/flags, from `src_guid` (`None` for an unknown source).
+    #[allow(clippy::too_many_arguments)]
+    fn hit_on(
+        dst_guid: &str,
+        dst_name: &str,
+        dst_flags: u32,
+        src_guid: Option<&str>,
+        spell_id: u64,
+        amount: i64,
+        t_ms: i64,
+    ) -> Event {
+        Event {
+            ts: ts(t_ms),
+            kind: EventKind::Damage {
+                base: Base {
+                    src_guid: src_guid.map(str::to_owned),
+                    src_name: src_guid.map(|_| "Attacker".to_owned()),
+                    src_flags: if src_guid.is_some() { PLAYER_FLAGS } else { 0 },
+                    src_raid_flags: 0,
+                    dst_guid: Some(dst_guid.to_owned()),
+                    dst_name: Some(dst_name.to_owned()),
+                    dst_flags,
+                    dst_raid_flags: 0,
+                },
+                spell: types::SpellInfo { id: spell_id, name: "Fireball".to_owned(), school: 1 },
+                adv: None,
+                amount,
+                overkill: -1,
+                raw: "SPELL_DAMAGE",
+            },
+        }
+    }
+
+    /// Incoming hit on group player `Player-1` from `src_guid` (`None` for an unknown source).
+    fn hit(src_guid: Option<&str>, spell_id: u64, amount: i64, t_ms: i64) -> Event {
+        hit_on("Player-1", "Victim", PLAYER_FLAGS, src_guid, spell_id, amount, t_ms)
+    }
+
+    #[test]
+    fn orders_hits_chronologically_and_nulls_unknown_source() {
+        let mut b = builder();
+        // Fed out of time order, and with a negative (non-damage) amount that must be dropped.
+        b.on_event(&hit(Some("Player-2"), 100, 500, 2000));
+        b.on_event(&hit(None, 2, 300, 1000));
+        b.on_event(&hit(Some("Player-2"), 100, -50, 3000));
+        let summary = finish(b);
+        let dh = summary.damage_hits.expect("populated for a fresh capture");
+        assert_eq!(dh.total, 2, "negative amounts aren't hits");
+        assert_eq!(dh.hits.len(), 2);
+        assert_eq!(dh.hits[0].t, 1000);
+        assert_eq!(dh.hits[0].source, None, "no src_guid on the log line");
+        assert_eq!(dh.hits[0].amount, 300);
+        assert_eq!(dh.hits[1].t, 2000);
+        assert_eq!(dh.hits[1].amount, 500);
+        assert!(dh.hits[1].source.is_some());
+    }
+
+    #[test]
+    fn remaps_unit_and_source_to_the_survivor_timeline_unit_indices() {
+        let mut b = builder();
+        b.on_event(&hit(Some("Player-2"), 100, 500, 1000));
+        let summary = finish(b);
+        let dh = summary.damage_hits.unwrap();
+        let row = &dh.hits[0];
+        assert_eq!(summary.units[row.unit].name, "Victim");
+        assert_eq!(summary.units[row.source.unwrap()].name, "Attacker");
+    }
+
+    #[test]
+    fn zero_hits_still_populates_the_object_for_a_fresh_capture() {
+        let summary = finish(builder());
+        let dh = summary.damage_hits.expect("None only means pre-feature history");
+        assert_eq!(dh.total, 0);
+        assert!(dh.hits.is_empty());
+    }
+
+    #[test]
+    fn retains_only_the_hardest_hits_up_to_the_cap_once_truncating() {
+        let total_fed = DAMAGE_HIT_CAP + 100;
+        let mut b = builder();
+        for i in 1..=total_fed {
+            // Amount rises with insertion order; log time runs the other way, so the retained hardest
+            // hits are both truncated correctly and still reported oldest-first.
+            b.on_event(&hit(None, 1, i as i64, (total_fed - i) as i64));
+        }
+        let summary = finish(b);
+        let dh = summary.damage_hits.unwrap();
+        assert_eq!(dh.total, total_fed as u64, "total counts every hit seen, not just retained ones");
+        assert_eq!(dh.hits.len(), DAMAGE_HIT_CAP);
+        let expected_min_amount = (total_fed - DAMAGE_HIT_CAP + 1) as i64;
+        assert_eq!(dh.hits.iter().map(|h| h.amount).min().unwrap(), expected_min_amount);
+        assert_eq!(dh.hits.iter().map(|h| h.amount).max().unwrap(), total_fed as i64);
+        assert!(dh.hits.windows(2).all(|w| w[0].t <= w[1].t), "hits must stay chronological");
+    }
+
+    /// A pull queued before this field existed deserializes with `damage_hits: None`, not an error.
+    #[test]
+    fn legacy_json_without_the_field_deserializes_to_none() {
+        let summary: PullSummary = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "source": {"companion_version": "0.9.0", "log_file": "x.txt", "build": "1.60.1",
+                        "logger": {"guid": "Player-1", "name": "Coffee"}},
+            "encounter": {"id": 1, "name": "Boss", "difficulty": 1, "group_size": 5, "instance_id": 33,
+                          "zone": "Keep", "success": true, "fight_ms": 1000},
+            "started_at": "2026-12-11T00:00:00Z",
+            "ended_at": "2026-12-11T00:00:01Z",
+            "boss_hp_pct_end": 0.0,
+            "units": [],
+            "tracks": {"step_ms": 500, "units": {}},
+            "deaths": [],
+            "damage_taken": [],
+            "debuffs": [],
+            "enemy_casts": [],
+            "interrupts": [],
+            "dispels": [],
+            "totals": [],
+            "boss_hp": [],
+            "events_parsed": 0
+        }))
+        .unwrap();
+        assert!(summary.damage_hits.is_none());
+    }
+
+    #[test]
+    fn pets_and_totems_are_excluded_even_though_recap_still_covers_them() {
+        const PET_FLAGS: u32 = flags::MINE | flags::TYPE_PET;
+        const TOTEM_FLAGS: u32 = flags::MINE | flags::TYPE_GUARDIAN;
+        let mut b = builder();
+        b.on_event(&hit_on("Creature-0-1", "Felhunter", PET_FLAGS, Some("Player-2"), 200, 400, 1000));
+        b.on_event(&hit_on("Creature-0-2", "Earthbind Totem", TOTEM_FLAGS, Some("Player-2"), 201, 400, 1500));
+        // A real player hit in the same pull, to confirm the classifier isn't rejecting everything.
+        b.on_event(&hit(Some("Player-2"), 202, 400, 2000));
+        let summary = finish(b);
+        let dh = summary.damage_hits.unwrap();
+        assert_eq!(dh.total, 1, "pet/totem hits must not count toward damage_hits at all");
+        assert_eq!(dh.hits.len(), 1);
+        assert_eq!(dh.hits[0].spell_id, 202);
+        assert_eq!(summary.units[dh.hits[0].unit].name, "Victim");
+    }
+
+    #[test]
+    fn same_millisecond_hits_keep_their_arrival_order() {
+        let mut b = builder();
+        b.on_event(&hit(Some("Player-2"), 501, 100, 5000));
+        b.on_event(&hit(Some("Player-2"), 502, 200, 5000));
+        let summary = finish(b);
+        let dh = summary.damage_hits.unwrap();
+        assert_eq!(dh.hits.len(), 2);
+        assert_eq!(dh.hits[0].spell_id, 501, "ties on t must stay in arrival order, not heap order");
+        assert_eq!(dh.hits[1].spell_id, 502);
     }
 }
