@@ -996,7 +996,13 @@ mod damage_hits_tests {
             "log.txt".to_owned(),
             Some("Test Zone".to_owned()),
             ts(0),
-            EncounterInfo { id: 1, name: "Boss".to_owned(), difficulty: 1, group_size: 1, instance_id: 1 },
+            EncounterInfo {
+                id: 1,
+                name: "Boss".to_owned(),
+                difficulty: 1,
+                group_size: 1,
+                instance_id: 1,
+            },
         )
     }
 
@@ -1091,7 +1097,10 @@ mod damage_hits_tests {
         }
         let summary = finish(b);
         let dh = summary.damage_hits.unwrap();
-        assert_eq!(dh.total, total_fed as u64, "total counts every hit seen, not just retained ones");
+        assert_eq!(
+            dh.total, total_fed as u64,
+            "total counts every hit seen, not just retained ones"
+        );
         assert_eq!(dh.hits.len(), DAMAGE_HIT_CAP);
         let expected_min_amount = (total_fed - DAMAGE_HIT_CAP + 1) as i64;
         assert_eq!(dh.hits.iter().map(|h| h.amount).min().unwrap(), expected_min_amount);
@@ -1132,8 +1141,24 @@ mod damage_hits_tests {
         const PET_FLAGS: u32 = flags::MINE | flags::TYPE_PET;
         const TOTEM_FLAGS: u32 = flags::MINE | flags::TYPE_GUARDIAN;
         let mut b = builder();
-        b.on_event(&hit_on("Creature-0-1", "Felhunter", PET_FLAGS, Some("Player-2"), 200, 400, 1000));
-        b.on_event(&hit_on("Creature-0-2", "Earthbind Totem", TOTEM_FLAGS, Some("Player-2"), 201, 400, 1500));
+        b.on_event(&hit_on(
+            "Creature-0-1",
+            "Felhunter",
+            PET_FLAGS,
+            Some("Player-2"),
+            200,
+            400,
+            1000,
+        ));
+        b.on_event(&hit_on(
+            "Creature-0-2",
+            "Earthbind Totem",
+            TOTEM_FLAGS,
+            Some("Player-2"),
+            201,
+            400,
+            1500,
+        ));
         // A real player hit in the same pull, to confirm the classifier isn't rejecting everything.
         b.on_event(&hit(Some("Player-2"), 202, 400, 2000));
         let summary = finish(b);
@@ -1152,7 +1177,10 @@ mod damage_hits_tests {
         let summary = finish(b);
         let dh = summary.damage_hits.unwrap();
         assert_eq!(dh.hits.len(), 2);
-        assert_eq!(dh.hits[0].spell_id, 501, "ties on t must stay in arrival order, not heap order");
+        assert_eq!(
+            dh.hits[0].spell_id, 501,
+            "ties on t must stay in arrival order, not heap order"
+        );
         assert_eq!(dh.hits[1].spell_id, 502);
     }
 }
