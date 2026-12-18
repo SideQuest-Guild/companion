@@ -9,9 +9,9 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 
 use super::parser::{npc_id_from_guid, player_short_name};
 use super::types::{
-    self, Advanced, Base, DamageHit, DamageHits, DamageTaken, Death, DebuffUptime, Dispel,
-    Encounter, EnemyCast, Event, EventKind, Interrupt, KillingBlow, Logger, PullSummary, RecapRow,
-    Source, TrackRow, Tracks, Unit, UnitKind, UnitTotals,
+    self, Advanced, Base, DamageHit, DamageHits, DamageTaken, Death, DebuffUptime, DebuffWindow,
+    Dispel, Encounter, EnemyCast, Event, EventKind, Interrupt, KillingBlow, Logger, PullSummary,
+    RecapRow, Source, TrackRow, Tracks, Unit, UnitKind, UnitTotals,
 };
 
 const TRACK_STEP_MS: u64 = 500;
@@ -24,6 +24,10 @@ const NPC_CAP: usize = 40;
 /// Hardest-hits retention cap for `damage_hits`: generous enough to cover any real pull's incoming hits,
 /// small enough to bound memory and upload size regardless of fight length.
 const DAMAGE_HIT_CAP: usize = 4096;
+/// Retention cap for `debuff_windows`: unlike `damage_hits` this is a plain truncation (application order),
+/// not a top-K heap, since there's no "hardest" to rank windows by; `debuffs`' aggregate counts and uptime
+/// are computed independently and stay complete past the cap.
+const DEBUFF_WINDOW_CAP: usize = 4096;
 /// `SWING_DAMAGE` / `SWING_DAMAGE_LANDED` twins land within ~0.11s of each other per the verified doc; 250ms
 /// gives slack without risking pairing unrelated hits of the same amount.
 const SWING_TWIN_WINDOW_MS: i64 = 250;
@@ -55,8 +59,13 @@ struct LastHit {
     overkill: i64,
 }
 
-struct OpenDebuff {
-    applied_at_ms: u64,
+/// Per-`(unit, spell_id)` running state for the `debuffs` aggregate, kept for the whole fight (never
+/// reset on close, unlike the old per-window-only tracking it replaces) so repeated applications
+/// accumulate `count`/`uptime_ms` correctly instead of overwriting them.
+struct DebuffAccum {
+    spell_name: String,
+    /// `Some(t)` while the debuff is currently up (the open window's start); `None` once closed.
+    open_since_ms: Option<u64>,
     count: u32,
     uptime_ms: u64,
 }
@@ -116,8 +125,11 @@ pub struct PullBuilder {
     deaths: Vec<Death>,
 
     damage_taken_rows: HashMap<(usize, u64), DamageTaken>,
-    open_debuffs: HashMap<(usize, u64), OpenDebuff>,
-    debuff_rows: HashMap<(usize, u64), DebuffUptime>,
+    debuff_accum: HashMap<(usize, u64), DebuffAccum>,
+    debuff_windows: Vec<DebuffWindow>,
+    /// Index into `debuff_windows` of the currently open window for a `(unit, spell_id)` key, if any; absent
+    /// once closed, and never recorded past [`DEBUFF_WINDOW_CAP`] (that window's close is then a no-op here).
+    open_window_idx: HashMap<(usize, u64), usize>,
     enemy_casts: Vec<EnemyCast>,
     interrupts: Vec<Interrupt>,
     dispels: Vec<Dispel>,
@@ -170,8 +182,9 @@ impl PullBuilder {
             recap_buf: HashMap::new(),
             deaths: Vec::new(),
             damage_taken_rows: HashMap::new(),
-            open_debuffs: HashMap::new(),
-            debuff_rows: HashMap::new(),
+            debuff_accum: HashMap::new(),
+            debuff_windows: Vec::new(),
+            open_window_idx: HashMap::new(),
             enemy_casts: Vec::new(),
             interrupts: Vec::new(),
             dispels: Vec::new(),
@@ -332,11 +345,14 @@ impl PullBuilder {
             EventKind::Dispel { base, spell, extra_spell_id, extra_spell_name } => {
                 self.on_dispel(base, spell, *extra_spell_id, extra_spell_name, t_ms)
             }
-            EventKind::AuraApplied { base, spell, aura_type } => {
-                self.on_aura(base, spell, aura_type, true, t_ms)
+            EventKind::AuraApplied { base, spell, aura_type, dose } => {
+                self.on_aura_applied(base, spell, aura_type, *dose, t_ms)
             }
-            EventKind::AuraRemoved { base, spell, aura_type } => {
-                self.on_aura(base, spell, aura_type, false, t_ms)
+            EventKind::AuraRefresh { base, spell, aura_type } => {
+                self.on_aura_refresh(base, spell, aura_type, t_ms)
+            }
+            EventKind::AuraRemoved { base, spell, aura_type, dose } => {
+                self.on_aura_removed(base, spell, aura_type, *dose, t_ms)
             }
             EventKind::EncounterStart { .. }
             | EventKind::EncounterEnd { .. }
@@ -351,6 +367,18 @@ impl PullBuilder {
             return; // only group members' deaths are reported
         }
         let t = t_ms.max(0) as u64;
+        // Death ends every debuff still on this unit, not just whichever one gets credited as the killing
+        // blow -- without this they'd stay open past this unit's last real event and close only via the
+        // fight-end fallback, with the wrong (much longer) uptime.
+        let open_on_unit: Vec<(usize, u64)> = self
+            .debuff_accum
+            .iter()
+            .filter(|(key, acc)| key.0 == idx && acc.open_since_ms.is_some())
+            .map(|(key, _)| *key)
+            .collect();
+        for key in open_on_unit {
+            self.close_debuff_window(key, t);
+        }
         let (x, y) = self.units[idx].last_pos.unwrap_or((0.0, 0.0));
         // The log writes overkill -1 for a hit that didn't overkill (and the last hit logged before a death often
         // didn't: the killing one can go unlogged). The site takes 0 or more, and rejected a whole pull over a -1.
@@ -617,6 +645,10 @@ impl PullBuilder {
         let (Some(src_guid), Some(dst_guid)) = (&base.src_guid, &base.dst_guid) else { return };
         let src_idx = self.register(src_guid, base.src_name.as_deref(), base.src_flags);
         let dst_idx = self.register(dst_guid, base.dst_name.as_deref(), base.dst_flags);
+        // A dispel is a second, independent way a tracked debuff window can end: close it here too in case
+        // the matching `SPELL_AURA_REMOVED` never arrives (or arrives out of order). No-op if nothing is
+        // open for this unit/spell -- e.g. the dispelled spell was a buff, not a tracked hostile debuff.
+        self.close_debuff_window((dst_idx, extra_id), t_ms.max(0) as u64);
         self.dispels.push(Dispel {
             t: t_ms.max(0) as u64,
             source: src_idx,
@@ -628,48 +660,120 @@ impl PullBuilder {
         });
     }
 
-    fn on_aura(
-        &mut self,
-        base: &Base,
-        spell: &types::SpellInfo,
-        aura_type: &str,
-        applied: bool,
-        t_ms: i64,
-    ) {
-        if aura_type != "DEBUFF" {
-            return;
-        }
-        let (Some(src_guid), Some(dst_guid)) = (&base.src_guid, &base.dst_guid) else { return };
+    /// `src` hostile and `dst` a group member, both registered -- the only pairing `debuff_windows`/`debuffs`
+    /// track. `None` for a buff, a debuff applied by a group member on an enemy, or a missing GUID.
+    fn hostile_debuff_pair(&mut self, base: &Base) -> Option<(usize, usize)> {
+        let (src_guid, dst_guid) = (base.src_guid.as_ref()?, base.dst_guid.as_ref()?);
         let src_idx = self.register(src_guid, base.src_name.as_deref(), base.src_flags);
         let dst_idx = self.register(dst_guid, base.dst_name.as_deref(), base.dst_flags);
         if !types::is_hostile(self.units[src_idx].flags)
             || !types::is_group(self.units[dst_idx].flags)
         {
-            return; // hostile-applied, on members only
+            return None;
         }
+        Some((src_idx, dst_idx))
+    }
+
+    /// Open a new debuff window (and bump the reapplication count) for `key`, unless the cap is already
+    /// full -- the aggregate (`count`/`uptime_ms`) always keeps tracking regardless.
+    fn open_debuff_window(&mut self, key: (usize, u64), spell_name: &str, t: u64) {
+        let acc = self.debuff_accum.entry(key).or_insert_with(|| DebuffAccum {
+            spell_name: spell_name.to_owned(),
+            open_since_ms: None,
+            count: 0,
+            uptime_ms: 0,
+        });
+        acc.spell_name = spell_name.to_owned();
+        acc.open_since_ms = Some(t);
+        acc.count += 1;
+        if self.debuff_windows.len() < DEBUFF_WINDOW_CAP {
+            let idx = self.debuff_windows.len();
+            self.debuff_windows.push(DebuffWindow {
+                unit: key.0,
+                spell_id: key.1,
+                spell: spell_name.to_owned(),
+                t,
+                end: None,
+            });
+            self.open_window_idx.insert(key, idx);
+        }
+    }
+
+    /// Close `key`'s open window (if any) at `t`, folding its elapsed time into the aggregate's `uptime_ms`.
+    /// A no-op if nothing is open -- already closed, never opened in this segment, or past the window cap.
+    fn close_debuff_window(&mut self, key: (usize, u64), t: u64) {
+        let Some(acc) = self.debuff_accum.get_mut(&key) else { return };
+        let Some(open_t) = acc.open_since_ms.take() else { return };
+        acc.uptime_ms += t.saturating_sub(open_t);
+        if let Some(idx) = self.open_window_idx.remove(&key) {
+            self.debuff_windows[idx].end = Some(t);
+        }
+    }
+
+    fn on_aura_applied(
+        &mut self,
+        base: &Base,
+        spell: &types::SpellInfo,
+        aura_type: &str,
+        dose: bool,
+        t_ms: i64,
+    ) {
+        if aura_type != "DEBUFF" {
+            return;
+        }
+        let Some((_src_idx, dst_idx)) = self.hostile_debuff_pair(base) else { return };
         let t = t_ms.max(0) as u64;
         let key = (dst_idx, spell.id);
-        if applied {
-            let entry = self.open_debuffs.entry(key).or_insert(OpenDebuff {
-                applied_at_ms: t,
-                count: 0,
-                uptime_ms: 0,
-            });
-            entry.applied_at_ms = t;
-            entry.count += 1;
-        } else if let Some(open) = self.open_debuffs.get_mut(&key) {
-            open.uptime_ms += t.saturating_sub(open.applied_at_ms);
-            let row = self.debuff_rows.entry(key).or_insert_with(|| DebuffUptime {
-                unit: dst_idx,
-                spell_id: spell.id,
-                spell: spell.name.clone(),
-                count: 0,
-                uptime_ms: 0,
-            });
-            row.count = open.count;
-            row.uptime_ms = open.uptime_ms;
-            self.open_debuffs.remove(&key);
+        if dose {
+            // A stack added to an already-active debuff. If none is actually open (a defensive fallback for
+            // a dose arriving without ever seeing the real application), treat it as that application;
+            // otherwise the debuff is already tracked and this must not bump the count or touch the window.
+            if !self.debuff_accum.get(&key).is_some_and(|a| a.open_since_ms.is_some()) {
+                self.open_debuff_window(key, &spell.name, t);
+            }
+            return;
         }
+        // A real (re)application. A window already open here means the log never emitted a `REMOVED` for
+        // the previous instance (or it was a dose/broken event that intentionally left it open) -- close
+        // the stale window at this same instant instead of losing it or extending it indefinitely.
+        if self.debuff_accum.get(&key).is_some_and(|a| a.open_since_ms.is_some()) {
+            self.close_debuff_window(key, t);
+        }
+        self.open_debuff_window(key, &spell.name, t);
+    }
+
+    fn on_aura_refresh(
+        &mut self,
+        base: &Base,
+        spell: &types::SpellInfo,
+        aura_type: &str,
+        t_ms: i64,
+    ) {
+        if aura_type != "DEBUFF" {
+            return;
+        }
+        let Some((_src_idx, dst_idx)) = self.hostile_debuff_pair(base) else { return };
+        let key = (dst_idx, spell.id);
+        // The same instance continuing: never splits or restarts the window. Only a defensive fallback for
+        // a refresh with nothing open (the debuff was already up when the segment started) opens one.
+        if !self.debuff_accum.get(&key).is_some_and(|a| a.open_since_ms.is_some()) {
+            self.open_debuff_window(key, &spell.name, t_ms.max(0) as u64);
+        }
+    }
+
+    fn on_aura_removed(
+        &mut self,
+        base: &Base,
+        spell: &types::SpellInfo,
+        aura_type: &str,
+        dose: bool,
+        t_ms: i64,
+    ) {
+        if aura_type != "DEBUFF" || dose {
+            return; // a dose decrease leaves the debuff (and its window) up
+        }
+        let Some((_src_idx, dst_idx)) = self.hostile_debuff_pair(base) else { return };
+        self.close_debuff_window((dst_idx, spell.id), t_ms.max(0) as u64);
     }
 
     /// Finalize at segment close. `end_log_ts` is the last event time (END, or the silence/watchdog cutoff);
@@ -681,21 +785,6 @@ impl PullBuilder {
         fight_ms: u64,
         ended_at_log: NaiveDateTime,
     ) -> PullSummary {
-        // Close any debuffs still active at fight end.
-        let end_t = fight_ms;
-        for (key, open) in std::mem::take(&mut self.open_debuffs) {
-            let uptime = open.uptime_ms + end_t.saturating_sub(open.applied_at_ms);
-            let row = self.debuff_rows.entry(key).or_insert_with(|| DebuffUptime {
-                unit: key.0,
-                spell_id: key.1,
-                spell: String::new(),
-                count: 0,
-                uptime_ms: 0,
-            });
-            row.count = open.count;
-            row.uptime_ms = uptime;
-        }
-
         let kinds = self.classify_units();
         let keep = self.decide_keep(&kinds);
         let mut old_to_new = vec![None; self.units.len()];
@@ -747,12 +836,31 @@ impl PullBuilder {
             })
             .collect();
 
-        let debuffs: Vec<DebuffUptime> = self
-            .debuff_rows
-            .into_values()
-            .filter_map(|mut r| {
-                r.unit = old_to_new[r.unit]?;
-                Some(r)
+        // Debuffs still open at fight end (`debuff_windows` leaves their `end` as `None`, an open interval)
+        // still owe the aggregate their elapsed time up to the fight's close.
+        let debuffs: Vec<DebuffUptime> = std::mem::take(&mut self.debuff_accum)
+            .into_iter()
+            .filter_map(|(key, mut acc)| {
+                if let Some(open_t) = acc.open_since_ms.take() {
+                    acc.uptime_ms += fight_ms.saturating_sub(open_t);
+                }
+                let unit = old_to_new[key.0]?;
+                Some(DebuffUptime {
+                    unit,
+                    spell_id: key.1,
+                    spell: acc.spell_name,
+                    count: acc.count,
+                    uptime_ms: acc.uptime_ms,
+                })
+            })
+            .collect();
+
+        let debuff_windows: Vec<DebuffWindow> = self
+            .debuff_windows
+            .into_iter()
+            .filter_map(|mut w| {
+                w.unit = old_to_new[w.unit]?;
+                Some(w)
             })
             .collect();
 
@@ -861,6 +969,7 @@ impl PullBuilder {
             damage_taken,
             damage_hits: Some(damage_hits),
             debuffs,
+            debuff_windows: Some(debuff_windows),
             enemy_casts,
             interrupts,
             dispels,
@@ -1182,5 +1291,316 @@ mod damage_hits_tests {
             "ties on t must stay in arrival order, not heap order"
         );
         assert_eq!(dh.hits[1].spell_id, 502);
+    }
+}
+
+#[cfg(test)]
+mod debuff_window_tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use types::flags;
+
+    const BOSS_FLAGS: u32 = flags::HOSTILE | flags::TYPE_NPC;
+    const PLAYER_FLAGS: u32 = flags::MINE | flags::TYPE_PLAYER;
+    const DEBUFF_SPELL: u64 = 12345;
+    const DEBUFF_NAME: &str = "Curse";
+
+    fn ts(ms: i64) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 1, 1).unwrap().and_hms_opt(20, 0, 0).unwrap()
+            + chrono::Duration::milliseconds(ms)
+    }
+
+    fn builder() -> PullBuilder {
+        PullBuilder::new(
+            "1.0.0".to_owned(),
+            "log.txt".to_owned(),
+            Some("Test Zone".to_owned()),
+            ts(0),
+            EncounterInfo {
+                id: 1,
+                name: "Boss".to_owned(),
+                difficulty: 1,
+                group_size: 1,
+                instance_id: 1,
+            },
+        )
+    }
+
+    fn finish(b: PullBuilder, fight_ms: u64) -> PullSummary {
+        b.finish(&chrono::Local, true, fight_ms, ts(fight_ms as i64))
+    }
+
+    fn boss_base(dst_guid: &str, dst_name: &str) -> Base {
+        Base {
+            src_guid: Some("Creature-0-1".to_owned()),
+            src_name: Some("Boss".to_owned()),
+            src_flags: BOSS_FLAGS,
+            src_raid_flags: 0,
+            dst_guid: Some(dst_guid.to_owned()),
+            dst_name: Some(dst_name.to_owned()),
+            dst_flags: PLAYER_FLAGS,
+            dst_raid_flags: 0,
+        }
+    }
+
+    fn spell(id: u64, name: &str) -> types::SpellInfo {
+        types::SpellInfo { id, name: name.to_owned(), school: 1 }
+    }
+
+    fn apply(dst_guid: &str, dst_name: &str, spell_id: u64, t_ms: i64) -> Event {
+        Event {
+            ts: ts(t_ms),
+            kind: EventKind::AuraApplied {
+                base: boss_base(dst_guid, dst_name),
+                spell: spell(spell_id, DEBUFF_NAME),
+                aura_type: "DEBUFF".to_owned(),
+                dose: false,
+            },
+        }
+    }
+
+    fn apply_dose(dst_guid: &str, dst_name: &str, spell_id: u64, t_ms: i64) -> Event {
+        Event {
+            ts: ts(t_ms),
+            kind: EventKind::AuraApplied {
+                base: boss_base(dst_guid, dst_name),
+                spell: spell(spell_id, DEBUFF_NAME),
+                aura_type: "DEBUFF".to_owned(),
+                dose: true,
+            },
+        }
+    }
+
+    fn refresh(dst_guid: &str, dst_name: &str, spell_id: u64, t_ms: i64) -> Event {
+        Event {
+            ts: ts(t_ms),
+            kind: EventKind::AuraRefresh {
+                base: boss_base(dst_guid, dst_name),
+                spell: spell(spell_id, DEBUFF_NAME),
+                aura_type: "DEBUFF".to_owned(),
+            },
+        }
+    }
+
+    fn remove(dst_guid: &str, dst_name: &str, spell_id: u64, t_ms: i64) -> Event {
+        Event {
+            ts: ts(t_ms),
+            kind: EventKind::AuraRemoved {
+                base: boss_base(dst_guid, dst_name),
+                spell: spell(spell_id, DEBUFF_NAME),
+                aura_type: "DEBUFF".to_owned(),
+                dose: false,
+            },
+        }
+    }
+
+    fn remove_dose(dst_guid: &str, dst_name: &str, spell_id: u64, t_ms: i64) -> Event {
+        Event {
+            ts: ts(t_ms),
+            kind: EventKind::AuraRemoved {
+                base: boss_base(dst_guid, dst_name),
+                spell: spell(spell_id, DEBUFF_NAME),
+                aura_type: "DEBUFF".to_owned(),
+                dose: true,
+            },
+        }
+    }
+
+    fn dispel(dst_guid: &str, dst_name: &str, spell_id: u64, t_ms: i64) -> Event {
+        Event {
+            ts: ts(t_ms),
+            kind: EventKind::Dispel {
+                base: Base {
+                    src_guid: Some("Player-2".to_owned()),
+                    src_name: Some("Dispeller".to_owned()),
+                    src_flags: PLAYER_FLAGS,
+                    src_raid_flags: 0,
+                    dst_guid: Some(dst_guid.to_owned()),
+                    dst_name: Some(dst_name.to_owned()),
+                    dst_flags: PLAYER_FLAGS,
+                    dst_raid_flags: 0,
+                },
+                spell: spell(999, "Dispel Magic"),
+                extra_spell_id: spell_id,
+                extra_spell_name: DEBUFF_NAME.to_owned(),
+            },
+        }
+    }
+
+    fn unit_died(dst_guid: &str, dst_name: &str, t_ms: i64) -> Event {
+        Event {
+            ts: ts(t_ms),
+            kind: EventKind::UnitDied {
+                base: Base {
+                    src_guid: None,
+                    src_name: None,
+                    src_flags: 0,
+                    src_raid_flags: 0,
+                    dst_guid: Some(dst_guid.to_owned()),
+                    dst_name: Some(dst_name.to_owned()),
+                    dst_flags: PLAYER_FLAGS,
+                    dst_raid_flags: 0,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn apply_then_remove_produces_one_closed_window() {
+        let mut b = builder();
+        b.on_event(&apply("Player-1", "Victim", DEBUFF_SPELL, 1000));
+        b.on_event(&remove("Player-1", "Victim", DEBUFF_SPELL, 5000));
+        let summary = finish(b, 10_000);
+        let windows = summary.debuff_windows.expect("populated for a fresh capture");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].spell_id, DEBUFF_SPELL);
+        assert_eq!(windows[0].t, 1000);
+        assert_eq!(windows[0].end, Some(5000));
+        assert_eq!(summary.debuffs.len(), 1);
+        assert_eq!(summary.debuffs[0].count, 1);
+        assert_eq!(summary.debuffs[0].uptime_ms, 4000);
+    }
+
+    #[test]
+    fn dose_and_refresh_never_split_or_reopen_the_window() {
+        let mut b = builder();
+        b.on_event(&apply("Player-1", "Victim", DEBUFF_SPELL, 1000));
+        b.on_event(&apply_dose("Player-1", "Victim", DEBUFF_SPELL, 2000));
+        b.on_event(&refresh("Player-1", "Victim", DEBUFF_SPELL, 3000));
+        b.on_event(&remove_dose("Player-1", "Victim", DEBUFF_SPELL, 4000));
+        b.on_event(&remove("Player-1", "Victim", DEBUFF_SPELL, 5000));
+        let summary = finish(b, 10_000);
+        let windows = summary.debuff_windows.unwrap();
+        assert_eq!(windows.len(), 1, "dose/refresh/dose-removal must not open extra windows");
+        assert_eq!(windows[0].t, 1000);
+        assert_eq!(windows[0].end, Some(5000), "only the real REMOVED closes the window");
+        assert_eq!(summary.debuffs[0].count, 1, "dose changes must not count as reapplications");
+        assert_eq!(summary.debuffs[0].uptime_ms, 4000);
+    }
+
+    #[test]
+    fn repeated_applications_produce_separate_windows_and_accumulate_the_aggregate() {
+        let mut b = builder();
+        b.on_event(&apply("Player-1", "Victim", DEBUFF_SPELL, 1000));
+        b.on_event(&remove("Player-1", "Victim", DEBUFF_SPELL, 2000));
+        b.on_event(&apply("Player-1", "Victim", DEBUFF_SPELL, 3000));
+        b.on_event(&remove("Player-1", "Victim", DEBUFF_SPELL, 4000));
+        let summary = finish(b, 10_000);
+        let windows = summary.debuff_windows.unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!((windows[0].t, windows[0].end), (1000, Some(2000)));
+        assert_eq!((windows[1].t, windows[1].end), (3000, Some(4000)));
+        assert_eq!(
+            summary.debuffs[0].count, 2,
+            "both applications must be counted, not overwritten"
+        );
+        assert_eq!(summary.debuffs[0].uptime_ms, 2000, "both windows' uptime must accumulate");
+    }
+
+    #[test]
+    fn dispel_closes_the_window_without_a_matching_removed() {
+        let mut b = builder();
+        b.on_event(&apply("Player-1", "Victim", DEBUFF_SPELL, 1000));
+        b.on_event(&dispel("Player-1", "Victim", DEBUFF_SPELL, 3000));
+        let summary = finish(b, 10_000);
+        let windows = summary.debuff_windows.unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].end, Some(3000), "the dispel itself must close the open window");
+        assert_eq!(summary.debuffs[0].uptime_ms, 2000);
+        assert_eq!(summary.dispels.len(), 1, "the dispel is still reported normally");
+    }
+
+    #[test]
+    fn unit_death_closes_every_open_window_on_that_unit() {
+        let mut b = builder();
+        b.on_event(&apply("Player-1", "Victim", DEBUFF_SPELL, 1000));
+        b.on_event(&apply("Player-1", "Victim", 999, 1500)); // a second, distinct debuff
+        b.on_event(&unit_died("Player-1", "Victim", 4000));
+        let summary = finish(b, 10_000);
+        let windows = summary.debuff_windows.unwrap();
+        assert_eq!(windows.len(), 2);
+        assert!(windows.iter().all(|w| w.end == Some(4000)), "death must close every open debuff");
+    }
+
+    #[test]
+    fn still_open_at_segment_close_has_a_null_end_but_counts_toward_uptime() {
+        let mut b = builder();
+        b.on_event(&apply("Player-1", "Victim", DEBUFF_SPELL, 1000));
+        let summary = finish(b, 6000);
+        let windows = summary.debuff_windows.unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].end, None, "still active at segment close: an open interval");
+        assert_eq!(
+            summary.debuffs[0].uptime_ms, 5000,
+            "the aggregate must still credit uptime through fight end"
+        );
+    }
+
+    #[test]
+    fn removed_with_no_matching_open_window_is_a_no_op() {
+        // The segment can start mid-debuff (applied before ENCOUNTER_START, never seen); its REMOVED must
+        // not create a window or an aggregate row out of nothing.
+        let mut b = builder();
+        b.on_event(&remove("Player-1", "Victim", DEBUFF_SPELL, 2000));
+        let summary = finish(b, 10_000);
+        assert!(summary.debuff_windows.unwrap().is_empty());
+        assert!(summary.debuffs.is_empty());
+    }
+
+    #[test]
+    fn remaps_unit_indices_to_the_survivor_timeline() {
+        let mut b = builder();
+        b.on_event(&apply("Player-2", "Victim", DEBUFF_SPELL, 1000));
+        b.on_event(&remove("Player-2", "Victim", DEBUFF_SPELL, 2000));
+        let summary = finish(b, 10_000);
+        let windows = summary.debuff_windows.unwrap();
+        assert_eq!(summary.units[windows[0].unit].name, "Victim");
+    }
+
+    #[test]
+    fn cap_truncates_the_window_list_but_never_the_aggregate() {
+        let total_applications = DEBUFF_WINDOW_CAP + 50;
+        let mut b = builder();
+        for i in 0..total_applications {
+            let t = (i * 10) as i64;
+            b.on_event(&apply("Player-1", "Victim", DEBUFF_SPELL, t));
+            b.on_event(&remove("Player-1", "Victim", DEBUFF_SPELL, t + 5));
+        }
+        let summary = finish(b, (total_applications * 10 + 100) as u64);
+        let windows = summary.debuff_windows.unwrap();
+        assert_eq!(windows.len(), DEBUFF_WINDOW_CAP, "the window list truncates at the cap");
+        assert_eq!(
+            summary.debuffs[0].count, total_applications as u32,
+            "the aggregate must count every application regardless of the window cap"
+        );
+        assert_eq!(summary.debuffs[0].uptime_ms, (total_applications * 5) as u64);
+    }
+
+    /// A pull queued before this field existed deserializes with `debuff_windows: None`, not an error.
+    #[test]
+    fn legacy_json_without_the_field_deserializes_to_none() {
+        let summary: PullSummary = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "source": {"companion_version": "0.9.0", "log_file": "x.txt", "build": "1.60.1",
+                        "logger": {"guid": "Player-1", "name": "Coffee"}},
+            "encounter": {"id": 1, "name": "Boss", "difficulty": 1, "group_size": 5, "instance_id": 33,
+                          "zone": "Keep", "success": true, "fight_ms": 1000},
+            "started_at": "2026-12-11T00:00:00Z",
+            "ended_at": "2026-12-11T00:00:01Z",
+            "boss_hp_pct_end": 0.0,
+            "units": [],
+            "tracks": {"step_ms": 500, "units": {}},
+            "deaths": [],
+            "damage_taken": [],
+            "debuffs": [],
+            "enemy_casts": [],
+            "interrupts": [],
+            "dispels": [],
+            "totals": [],
+            "boss_hp": [],
+            "events_parsed": 0
+        }))
+        .unwrap();
+        assert!(summary.debuff_windows.is_none());
     }
 }

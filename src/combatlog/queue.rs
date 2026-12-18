@@ -104,6 +104,7 @@ mod tests {
         assert_eq!(pending[0].0, hash);
         assert_eq!(pending[0].1.encounter.name, "Boss");
         assert!(pending[0].1.damage_hits.is_none(), "pre-feature fixture has no damage_hits");
+        assert!(pending[0].1.debuff_windows.is_none(), "pre-feature fixture has no debuff_windows");
         remove(dir.path(), &hash).unwrap();
         assert!(load_pending(dir.path()).is_empty());
     }

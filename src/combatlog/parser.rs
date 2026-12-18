@@ -387,15 +387,17 @@ fn parse_cleu(ts: NaiveDateTime, name: &str, tokens: &[String]) -> LineResult {
         "SPELL_CAST_SUCCESS" => parse_cast_success(ts, base, rest),
         "SPELL_INTERRUPT" => parse_interrupt_or_dispel(ts, base, rest, false),
         "SPELL_DISPEL" => parse_interrupt_or_dispel(ts, base, rest, true),
-        "SPELL_AURA_APPLIED" | "SPELL_AURA_APPLIED_DOSE" => parse_aura(ts, base, rest, true),
-        "SPELL_AURA_REMOVED"
-        | "SPELL_AURA_REMOVED_DOSE"
-        | "SPELL_AURA_BROKEN"
-        | "SPELL_AURA_BROKEN_SPELL" => parse_aura(ts, base, rest, false),
-        // SPELL_AURA_REFRESH, SWING_MISSED, SPELL_MISSED, RANGE_MISSED, DAMAGE_SHIELD_MISSED,
-        // SPELL_CAST_FAILED, SPELL_ENERGIZE/_PERIODIC_ENERGIZE, SPELL_DRAIN, SPELL_ABSORBED,
-        // SPELL_EXTRA_ATTACKS, SPELL_CREATE, MAP_CHANGE, PARTY_KILL, CHALLENGE_MODE_*: known
-        // but not needed for PullSummary v1.
+        "SPELL_AURA_APPLIED" => parse_aura(ts, base, rest, AuraAction::Applied),
+        "SPELL_AURA_APPLIED_DOSE" => parse_aura(ts, base, rest, AuraAction::AppliedDose),
+        "SPELL_AURA_REFRESH" => parse_aura(ts, base, rest, AuraAction::Refresh),
+        "SPELL_AURA_REMOVED" => parse_aura(ts, base, rest, AuraAction::Removed),
+        "SPELL_AURA_REMOVED_DOSE" => parse_aura(ts, base, rest, AuraAction::RemovedDose),
+        "SPELL_AURA_BROKEN" | "SPELL_AURA_BROKEN_SPELL" => {
+            parse_aura(ts, base, rest, AuraAction::Removed)
+        }
+        // SWING_MISSED, SPELL_MISSED, RANGE_MISSED, DAMAGE_SHIELD_MISSED, SPELL_CAST_FAILED,
+        // SPELL_ENERGIZE/_PERIODIC_ENERGIZE, SPELL_DRAIN, SPELL_ABSORBED, SPELL_EXTRA_ATTACKS,
+        // SPELL_CREATE, MAP_CHANGE, PARTY_KILL, CHALLENGE_MODE_*: known but not needed for PullSummary v1.
         _ => LineResult::Ignored,
     }
 }
@@ -529,15 +531,27 @@ fn parse_interrupt_or_dispel(
     LineResult::Event(Event { ts, kind })
 }
 
-fn parse_aura(ts: NaiveDateTime, base: Base, rest: &[String], applied: bool) -> LineResult {
+/// Which `SPELL_AURA_*` event a `CLEU` line carries; dose and refresh variants are kept distinct from a
+/// real application or removal so the summarizer never opens or closes a debuff window for one.
+enum AuraAction {
+    Applied,
+    AppliedDose,
+    Refresh,
+    Removed,
+    RemovedDose,
+}
+
+fn parse_aura(ts: NaiveDateTime, base: Base, rest: &[String], action: AuraAction) -> LineResult {
     let Some((spell, rest1)) = parse_spell(rest) else {
         return LineResult::Bad;
     };
     let aura_type = rest1.first().and_then(|t| str_field(t)).unwrap_or_default();
-    let kind = if applied {
-        EventKind::AuraApplied { base, spell, aura_type }
-    } else {
-        EventKind::AuraRemoved { base, spell, aura_type }
+    let kind = match action {
+        AuraAction::Applied => EventKind::AuraApplied { base, spell, aura_type, dose: false },
+        AuraAction::AppliedDose => EventKind::AuraApplied { base, spell, aura_type, dose: true },
+        AuraAction::Refresh => EventKind::AuraRefresh { base, spell, aura_type },
+        AuraAction::Removed => EventKind::AuraRemoved { base, spell, aura_type, dose: false },
+        AuraAction::RemovedDose => EventKind::AuraRemoved { base, spell, aura_type, dose: true },
     };
     LineResult::Event(Event { ts, kind })
 }
@@ -709,6 +723,41 @@ mod tests {
     fn blank_line_is_ignored_not_bad() {
         assert_eq!(parse_line(""), LineResult::Ignored);
         assert_eq!(parse_line("   "), LineResult::Ignored);
+    }
+
+    #[test]
+    fn parses_aura_refresh_and_dose_events_distinctly() {
+        let refresh = "11/16/2026 23:20:02.1431  SPELL_AURA_REFRESH,Player-1,\"P1-R-N-EU\",0x512,0x80000000,Creature-0-1-1-1-999-00000001,\"Boss\",0x10a48,0x80000000,20300,\"Judgement\",0x2,DEBUFF";
+        match parse_line(refresh) {
+            LineResult::Event(Event { kind: EventKind::AuraRefresh { aura_type, .. }, .. }) => {
+                assert_eq!(aura_type, "DEBUFF");
+            }
+            other => panic!("expected aura refresh, got {other:?}"),
+        }
+
+        let applied_dose = "11/16/2026 23:20:02.1431  SPELL_AURA_APPLIED_DOSE,Player-1,\"P1-R-N-EU\",0x512,0x80000000,Player-1,\"P1-R-N-EU\",0x512,0x80000000,1299038,\"Plainsrunning\",0x1,BUFF,2";
+        match parse_line(applied_dose) {
+            LineResult::Event(Event { kind: EventKind::AuraApplied { dose, .. }, .. }) => {
+                assert!(dose, "APPLIED_DOSE must be flagged as a dose, not a fresh application");
+            }
+            other => panic!("expected aura applied, got {other:?}"),
+        }
+
+        let removed_dose = "11/16/2026 23:20:02.1431  SPELL_AURA_REMOVED_DOSE,Player-1,\"P1-R-N-EU\",0x512,0x80000000,Player-1,\"P1-R-N-EU\",0x512,0x80000000,1299038,\"Plainsrunning\",0x1,BUFF,1";
+        match parse_line(removed_dose) {
+            LineResult::Event(Event { kind: EventKind::AuraRemoved { dose, .. }, .. }) => {
+                assert!(dose, "REMOVED_DOSE must be flagged as a dose, not a full removal");
+            }
+            other => panic!("expected aura removed, got {other:?}"),
+        }
+
+        let broken = "11/16/2026 23:20:02.1431  SPELL_AURA_BROKEN_SPELL,Creature-0-1-1-1-999-00000001,\"Boss\",0x10a48,0x80000000,Player-1,\"P1-R-N-EU\",0x512,0x80000000,1,\"Polymorph\",0x1,DEBUFF,2,\"Fireball\"";
+        match parse_line(broken) {
+            LineResult::Event(Event { kind: EventKind::AuraRemoved { dose, .. }, .. }) => {
+                assert!(!dose, "a broken aura is a full removal, not a dose change");
+            }
+            other => panic!("expected aura removed, got {other:?}"),
+        }
     }
 
     #[test]

@@ -106,6 +106,15 @@ fn acl_on_dungeon_boss_yields_one_pull_for_fenrus_the_devourer() {
     assert!(!pull.boss_hp.is_empty(), "the boss took damage, so boss_hp should have samples");
     assert!(!pull.tracks.units.is_empty(), "at least one unit's position should have been tracked");
 
+    // The fixture's one hostile-on-player debuff in this segment ("Arugal's Gift") is removed without a
+    // matching applied (applied before ENCOUNTER_START), so it must not fabricate a window out of nothing;
+    // the field itself must still be populated (an empty array, not `None`) for a fresh capture.
+    assert_eq!(
+        pull.debuff_windows.as_ref().map(Vec::len),
+        Some(0),
+        "no in-segment application exists to pair with a window in this fixture"
+    );
+
     let json = serde_json::to_vec(pull).unwrap();
     let gzipped = gzip(&json);
     assert!(gzipped.len() <= 2 * 1024 * 1024, "must fit the contract's 2 MiB gzip limit");

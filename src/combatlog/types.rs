@@ -165,11 +165,25 @@ pub enum EventKind {
         base: Base,
         spell: SpellInfo,
         aura_type: String,
+        /// `true` for `SPELL_AURA_APPLIED_DOSE` (a stack added to an already-active aura): the aura was
+        /// already up, so this must never start a new debuff window or bump the reapplication count.
+        dose: bool,
+    },
+    /// `SPELL_AURA_REFRESH`: the aura's duration was renewed while it was already active. Never starts a
+    /// new window by itself; only a defensive fallback opens one if none is already open for the unit.
+    AuraRefresh {
+        base: Base,
+        spell: SpellInfo,
+        aura_type: String,
     },
     AuraRemoved {
         base: Base,
         spell: SpellInfo,
         aura_type: String,
+        /// `true` for `SPELL_AURA_REMOVED_DOSE` (a stack removed but the aura is still up): must never
+        /// close the debuff window. `false` covers `SPELL_AURA_REMOVED`, `_BROKEN` and `_BROKEN_SPELL`,
+        /// every case where the aura is actually gone.
+        dose: bool,
     },
     /// Recognized but not relevant to PullSummary (e.g. `SPELL_CAST_FAILED`, `SPELL_ENERGIZE`, misses).
     Ignored,
@@ -195,6 +209,10 @@ pub struct PullSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub damage_hits: Option<DamageHits>,
     pub debuffs: Vec<DebuffUptime>,
+    /// Timed hostile-debuff windows on group members, application order. `None`/absent on pulls recorded
+    /// before this field existed; always populated (possibly with zero windows) on pulls recorded since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debuff_windows: Option<Vec<DebuffWindow>>,
     pub enemy_casts: Vec<EnemyCast>,
     pub interrupts: Vec<Interrupt>,
     pub dispels: Vec<Dispel>,
@@ -331,6 +349,23 @@ pub struct DebuffUptime {
     pub spell: String,
     pub count: u32,
     pub uptime_ms: u64,
+}
+
+/// One hostile debuff instance on a group member, application to removal, in application order: the pull
+/// replay's timed-debuff track. `None`/absent on pulls recorded before this field existed; always populated
+/// (possibly with zero windows) on pulls recorded since, capped at [`crate::combatlog::summary::PullBuilder`]'s
+/// retention limit (dose changes and refreshes never split or extend this beyond the one window they
+/// belong to; `debuffs`' aggregate counts and uptime stay complete even past the cap).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DebuffWindow {
+    pub unit: usize,
+    pub spell_id: u64,
+    pub spell: String,
+    pub t: u64,
+    /// `None` if the debuff was still active when the segment closed (fight end, or an open pull abandoned
+    /// by the watchdog).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

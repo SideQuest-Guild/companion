@@ -112,8 +112,10 @@ positions, health, deaths, damage taken, debuffs, enemy casts, interrupts and di
 file, and never anything from outside a boss pull (trash, downtime between pulls, or your General chat). The
 summary also keeps the hardest individual hits taken by players across the whole pull (up to 4096 total, not
 per survivor, oldest first) so the review timeline can show exactly what landed and when, not just per-spell
-totals. Turn it off any time with **Upload boss pulls for review** in Settings → Sync (on by default). Turn on
-**Notify when a boss pull uploads** there for a desktop notification.
+totals, and the exact start and end of each hostile debuff on a player (up to 4096, application order) so the
+timeline can show when a debuff was actually up, not just its total uptime. Turn it off any time with **Upload
+boss pulls for review** in Settings → Sync (on by default). Turn on **Notify when a boss pull uploads** there for
+a desktop notification.
 
 **Turning on Advanced Combat Logging:** the review needs positions and health, which only Advanced Combat Logging
 records. Type `/combatlog` in game, or turn it on for good under **Options → Network → Advanced Combat Logging**.
