@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.14.0 (2026-12-22)
+
+### New
+
+- Record timestamped player hits for pull review
+- Capture timed debuffs for pull replays
+- Include player casts, gear and talents in pull reviews
+
 ## v0.13.0 (2026-12-15)
 
 ### New
