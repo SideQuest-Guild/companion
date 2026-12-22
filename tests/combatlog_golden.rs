@@ -94,6 +94,39 @@ fn acl_on_dungeon_boss_yields_one_pull_for_fenrus_the_devourer() {
         players.iter().all(|p| p.spec_id.is_some()),
         "every player should have a spec from COMBATANT_INFO"
     );
+    assert!(
+        players.iter().all(|p| p.talents.as_ref().is_some_and(|t| !t.is_empty())),
+        "every player should have talents from COMBATANT_INFO"
+    );
+    assert!(
+        players.iter().all(|p| p.gear.as_ref().is_some_and(|g| !g.is_empty())),
+        "every player should have gear from COMBATANT_INFO"
+    );
+    for player in &players {
+        for &(node_id, _entry_id, rank) in player.talents.as_ref().unwrap() {
+            assert!(node_id >= 1 && (1..=5).contains(&rank), "talent row out of contract bounds");
+        }
+        for &(slot, item_id, _enchant_id) in player.gear.as_ref().unwrap() {
+            assert!((1..=19).contains(&slot) && item_id > 0, "gear row out of contract bounds");
+        }
+    }
+
+    let player_casts = pull.player_casts.as_ref().expect("populated for a fresh capture");
+    assert!(!player_casts.is_empty(), "the fixture has real SPELL_CAST_SUCCESS lines from players");
+    assert!(!pull.player_casts_truncated);
+    for cast in player_casts {
+        assert!(cast.spell_id > 0, "contract requires spell_id > 0");
+        assert!(cast.unit < pull.units.len());
+        assert_eq!(
+            pull.units[cast.unit].kind,
+            sidequest_companion::combatlog::types::UnitKind::Player,
+            "player_casts is players only"
+        );
+    }
+    assert!(
+        player_casts.windows(2).all(|w| w[0].t <= w[1].t),
+        "player_casts must stay in cast order"
+    );
 
     // The heal's advanced block names its recipient, not the totem or its owner.
     let shaman = pull.units.iter().position(|u| u.name == "Player4").unwrap();
@@ -139,6 +172,21 @@ fn boss_tail_fixture_yields_one_pull_with_end_before_killing_blow() {
     assert!(pull.encounter.success);
     assert_eq!(pull.encounter.fight_ms, 11250);
     assert_eq!(pull.boss_hp_pct_end, Some(0.0));
+
+    let players: Vec<_> = pull
+        .units
+        .iter()
+        .filter(|u| u.kind == sidequest_companion::combatlog::types::UnitKind::Player)
+        .collect();
+    assert_eq!(players.len(), 5, "the fixture has 5 COMBATANT_INFO lines, one per party member");
+    assert!(players.iter().all(|p| p.talents.as_ref().is_some_and(|t| !t.is_empty())));
+    assert!(players.iter().all(|p| p.gear.as_ref().is_some_and(|g| !g.is_empty())));
+    assert!(pull.player_casts.as_ref().is_some_and(|c| !c.is_empty()));
+
+    let json = serde_json::to_vec(pull).unwrap();
+    let gzipped = gzip(&json);
+    assert!(gzipped.len() <= 2 * 1024 * 1024, "must fit the contract's 2 MiB gzip limit");
+    assert!(json.len() <= 16 * 1024 * 1024, "must fit the contract's 16 MiB decoded limit");
 
     // UNIT_DIED for the boss lands a few ms after END; the 2s tail must have kept it in the segment, so no
     // group member's death near the end is lost either (the boss's own death isn't reported as a `Death` row

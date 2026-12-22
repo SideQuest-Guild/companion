@@ -5,7 +5,7 @@
 
 use chrono::NaiveDateTime;
 
-use super::types::{Advanced, Base, Event, EventKind, SpellInfo};
+use super::types::{Advanced, Base, Event, EventKind, GearRow, SpellInfo, TalentRow};
 
 /// One parsed line, or a note that it could not be read.
 #[derive(Debug, Clone, PartialEq)]
@@ -246,16 +246,65 @@ fn parse_combatant_info(ts: NaiveDateTime, tokens: &[String]) -> LineResult {
     else {
         return LineResult::Event(Event {
             ts,
-            kind: EventKind::CombatantInfo { guid, spec: None, ilvl: None },
+            kind: EventKind::CombatantInfo {
+                guid,
+                spec: None,
+                ilvl: None,
+                talents: Vec::new(),
+                gear: Vec::new(),
+            },
         });
     };
     if talents_idx == 0 {
         return LineResult::Bad;
     }
     let spec = int_field(&tokens[talents_idx - 1]).map(|v| v as u32);
+    let talents = parse_talents(&tokens[talents_idx]);
     let gear_idx = talents_idx + 2; // talents, (0,0,0,0), gear
-    let ilvl = tokens.get(gear_idx).and_then(|t| gear_mean_ilvl(t));
-    LineResult::Event(Event { ts, kind: EventKind::CombatantInfo { guid, spec, ilvl } })
+    let (ilvl, gear) = tokens.get(gear_idx).map(|t| parse_gear(t)).unwrap_or((None, Vec::new()));
+    LineResult::Event(Event {
+        ts,
+        kind: EventKind::CombatantInfo { guid, spec, ilvl, talents, gear },
+    })
+}
+
+/// Max `units[].talents` rows per the contract (`sidequest_common.schemas.pulls`): generous for every real
+/// talent tree, small enough to bound the row never growing unbounded on a malformed line.
+const MAX_TALENTS: usize = 64;
+
+/// `[(nodeId,entryId,rank), ...]` from `COMBATANT_INFO`'s talent list. Validated per the contract
+/// (`nodeId >= 1`, `rank` 1..=5) and deduped by `nodeId` (first occurrence wins): a malformed or duplicate
+/// triple is dropped rather than failing the whole line, since the rest of `COMBATANT_INFO` is still useful.
+fn parse_talents(tok: &str) -> Vec<TalentRow> {
+    let inner = strip_outer(tok);
+    if inner.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut seen_nodes = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for entry in tokenize(inner) {
+        if rows.len() >= MAX_TALENTS {
+            break;
+        }
+        let fields = tokenize(strip_outer(&entry));
+        if fields.len() < 3 {
+            continue;
+        }
+        let (Some(node_id), Some(entry_id), Some(rank)) =
+            (int_field(&fields[0]), int_field(&fields[1]), int_field(&fields[2]))
+        else {
+            continue;
+        };
+        if node_id < 1 || entry_id < 0 || !(1..=5).contains(&rank) {
+            continue;
+        }
+        let node_id = node_id as u32;
+        if !seen_nodes.insert(node_id) {
+            continue; // keep the first occurrence of a node, same as the contract's uniqueness requirement
+        }
+        rows.push((node_id, entry_id as u32, rank as u8));
+    }
+    rows
 }
 
 fn starts_nested(tok: &str) -> bool {
@@ -274,21 +323,23 @@ fn strip_outer(s: &str) -> &str {
 }
 
 /// Mean item level of a `COMBATANT_INFO` gear list `[(itemID, ilvl, (..), (..), (..)), ...]` (19 slots),
-/// leaving out empty slots (itemID 0), the shirt (slot 3) and the tabard (slot 18).
+/// leaving out empty slots (itemID 0), the shirt (slot 3) and the tabard (slot 18) from the mean -- but
+/// still returning those slots' own `(slot, itemId, enchantId)` row if occupied, same as every other slot.
 const COSMETIC_SLOTS: [usize; 2] = [3, 18];
 
-fn gear_mean_ilvl(tok: &str) -> Option<f64> {
+/// Parses one `COMBATANT_INFO` gear list into its mean item level (as before, unaffected by this change)
+/// and `(slot, itemId, enchantId)` rows per the contract (`slot` 1..=19, nonzero items only). `slot` is
+/// `i + 1`: the list's 0-based position mirrors WoW's `INVSLOT_*` order 1-19 exactly.
+fn parse_gear(tok: &str) -> (Option<f64>, Vec<GearRow>) {
     let inner = strip_outer(tok);
     if inner.trim().is_empty() {
-        return None;
+        return (None, Vec::new());
     }
     let slots = tokenize(inner);
     let mut sum = 0.0;
     let mut n: u32 = 0;
-    for (i, slot) in slots.iter().enumerate() {
-        if COSMETIC_SLOTS.contains(&i) {
-            continue;
-        }
+    let mut rows = Vec::new();
+    for (i, slot) in slots.iter().enumerate().take(19) {
         let fields = tokenize(strip_outer(slot));
         if fields.len() < 2 {
             continue;
@@ -297,12 +348,22 @@ fn gear_mean_ilvl(tok: &str) -> Option<f64> {
         if item_id == 0 {
             continue;
         }
-        if let Some(ilvl) = float_field(&fields[1]) {
+        if !COSMETIC_SLOTS.contains(&i)
+            && let Some(ilvl) = float_field(&fields[1])
+        {
             sum += ilvl;
             n += 1;
         }
+        let enchant_id = fields
+            .get(2)
+            .map(|f| strip_outer(f))
+            .and_then(|e| tokenize(e).first().and_then(|t| int_field(t)))
+            .unwrap_or(0)
+            .max(0) as u32;
+        rows.push((i as u8 + 1, item_id as u32, enchant_id));
     }
-    if n == 0 { None } else { Some(sum / f64::from(n)) }
+    let mean_ilvl = if n == 0 { None } else { Some(sum / f64::from(n)) };
+    (mean_ilvl, rows)
 }
 
 fn parse_base(tokens: &[String]) -> Option<(Base, &[String])> {
@@ -673,16 +734,79 @@ mod tests {
         let line = "11/16/2026 23:42:58.2231  COMBATANT_INFO,Player-1000-00000002,0,57,78,92,58,73,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,792,1484,[(104944,129604,1),(104938,129598,5),(104946,129606,2),(104948,129608,2),(104941,129601,2),(104940,129600,3)],(0,0,0,0),[(0,0,(),(),()),(0,0,(),(),()),(5404,23,(),(),()),(0,0,(),(),()),(5317,25,(8481,0,0),(),()),(5355,28,(),(),()),(6480,20,(8481,0,0),(),()),(252425,15,(15,0,0),(),()),(15453,18,(),(),()),(4253,27,(8481,0,0),(),()),(5351,20,(),(),()),(11993,22,(),(12730),()),(0,0,(),(),()),(0,0,(),(),()),(2316,22,(),(),()),(6505,24,(),(),()),(0,0,(),(),()),(263411,16,(),(),()),(0,0,(),(),())],[Creature-0-6843-1-41218-10719-00007B7A52,16609,1,Player-1000-00000002,1304594,1],1,0,0,0";
         match parse_line(line) {
             LineResult::Event(Event {
-                kind: EventKind::CombatantInfo { guid, spec, ilvl },
+                kind: EventKind::CombatantInfo { guid, spec, ilvl, talents, gear },
                 ..
             }) => {
                 assert_eq!(guid, "Player-1000-00000002");
                 assert_eq!(spec, Some(1484));
                 let ilvl = ilvl.expect("ilvl");
                 assert!((ilvl - 21.666_666_666_666_668).abs() < 0.001, "ilvl={ilvl}");
+                assert_eq!(
+                    talents,
+                    vec![
+                        (104944, 129604, 1),
+                        (104938, 129598, 5),
+                        (104946, 129606, 2),
+                        (104948, 129608, 2),
+                        (104941, 129601, 2),
+                        (104940, 129600, 3),
+                    ]
+                );
+                // Only nonzero-item slots are kept; slot is the 1-based WoW inventory slot (0-based index + 1).
+                assert_eq!(
+                    gear.len(),
+                    12,
+                    "12 of the 19 slots have a nonzero item in this fixture"
+                );
+                assert_eq!(gear[0], (3, 5404, 0), "slot 3 (shoulder), no enchant");
+                assert_eq!(gear[1], (5, 5317, 8481), "slot 5 (chest), enchant 8481");
+                assert_eq!(gear[7], (11, 5351, 0), "slot 11 (finger1), no enchant");
+                assert!(gear.iter().all(|&(slot, item, _)| (1..=19).contains(&slot) && item > 0));
             }
             other => panic!("expected combatant info, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn combatant_info_without_talents_or_gear_is_still_parsed() {
+        // An older/minimal log shape (or a line truncated before the nested lists): spec/ilvl/talents/gear
+        // all come back empty rather than failing the whole line.
+        let line = "11/16/2026 23:42:58.2231  COMBATANT_INFO,Player-1000-00000002,0,57,78";
+        match parse_line(line) {
+            LineResult::Event(Event {
+                kind: EventKind::CombatantInfo { guid, spec, ilvl, talents, gear },
+                ..
+            }) => {
+                assert_eq!(guid, "Player-1000-00000002");
+                assert_eq!(spec, None);
+                assert_eq!(ilvl, None);
+                assert!(talents.is_empty());
+                assert!(gear.is_empty());
+            }
+            other => panic!("expected combatant info, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_talents_drops_invalid_and_duplicate_entries() {
+        // nodeId 0 is invalid (contract: nodeId >= 1), rank 0 and rank 6 are out of the contract's 1..=5
+        // range, and the second (999,1,2) repeats node 999 (first occurrence wins).
+        let rows = parse_talents("[(999,1,1),(0,1,1),(100,1,0),(200,1,6),(999,1,2)]");
+        assert_eq!(rows, vec![(999, 1, 1)]);
+    }
+
+    #[test]
+    fn parse_talents_caps_at_max_talents() {
+        let entries: Vec<String> = (1..=100).map(|n| format!("({n},1,1)")).collect::<Vec<_>>();
+        let rows = parse_talents(&format!("[{}]", entries.join(",")));
+        assert_eq!(rows.len(), MAX_TALENTS);
+    }
+
+    #[test]
+    fn parse_gear_skips_empty_slots_and_reads_enchant_ids() {
+        let (ilvl, rows) = parse_gear("[(0,0,(),(),()),(1234,20,(8481,0,0),(),()),(0,0,(),(),())]");
+        assert_eq!(ilvl, Some(20.0));
+        assert_eq!(rows, vec![(2, 1234, 8481)]);
     }
 
     #[test]

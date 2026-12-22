@@ -10,8 +10,9 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use super::parser::{npc_id_from_guid, player_short_name};
 use super::types::{
     self, Advanced, Base, DamageHit, DamageHits, DamageTaken, Death, DebuffUptime, DebuffWindow,
-    Dispel, Encounter, EnemyCast, Event, EventKind, Interrupt, KillingBlow, Logger, PullSummary,
-    RecapRow, Source, TrackRow, Tracks, Unit, UnitKind, UnitTotals,
+    Dispel, Encounter, EnemyCast, Event, EventKind, GearRow, Interrupt, KillingBlow, Logger,
+    PlayerCast, PullSummary, RecapRow, Source, TalentRow, TrackRow, Tracks, Unit, UnitKind,
+    UnitTotals,
 };
 
 const TRACK_STEP_MS: u64 = 500;
@@ -28,6 +29,9 @@ const DAMAGE_HIT_CAP: usize = 4096;
 /// not a top-K heap, since there's no "hardest" to rank windows by; `debuffs`' aggregate counts and uptime
 /// are computed independently and stay complete past the cap.
 const DEBUFF_WINDOW_CAP: usize = 4096;
+/// Retention cap for `player_casts` per the contract: beyond this, `player_casts_truncated` is set instead
+/// of growing the row further.
+const PLAYER_CAST_CAP: usize = 16_384;
 /// `SWING_DAMAGE` / `SWING_DAMAGE_LANDED` twins land within ~0.11s of each other per the verified doc; 250ms
 /// gives slack without risking pairing unrelated hits of the same amount.
 const SWING_TWIN_WINDOW_MS: i64 = 250;
@@ -41,6 +45,8 @@ struct UnitAccum {
     max_hp: u64,
     spec: Option<u32>,
     ilvl: Option<f64>,
+    talents: Option<Vec<TalentRow>>,
+    gear: Option<Vec<GearRow>>,
     npc_id: Option<u64>,
     last_pos: Option<(f64, f64)>,
     last_hp_pct: Option<f64>,
@@ -139,6 +145,9 @@ pub struct PullBuilder {
     damage_hits_total: u64,
     damage_hits_heap: BinaryHeap<Reverse<HitEntry>>,
 
+    player_casts: Vec<PlayerCast>,
+    player_casts_truncated: bool,
+
     events_parsed: u64,
 }
 
@@ -191,6 +200,8 @@ impl PullBuilder {
             recent_swings: Vec::new(),
             damage_hits_total: 0,
             damage_hits_heap: BinaryHeap::new(),
+            player_casts: Vec::new(),
+            player_casts_truncated: false,
             events_parsed: 0,
         }
     }
@@ -298,7 +309,7 @@ impl PullBuilder {
         match &event.kind {
             EventKind::Header { build, .. } => self.set_build(build.clone()),
             EventKind::ZoneChange { zone_name, .. } => self.set_zone_if_unset(zone_name.clone()),
-            EventKind::CombatantInfo { guid, spec, ilvl } => {
+            EventKind::CombatantInfo { guid, spec, ilvl, talents, gear } => {
                 let idx = self.register(guid, None, 0);
                 let unit = &mut self.units[idx];
                 if spec.is_some() {
@@ -306,6 +317,12 @@ impl PullBuilder {
                 }
                 if ilvl.is_some() {
                     unit.ilvl = *ilvl;
+                }
+                if !talents.is_empty() {
+                    unit.talents = Some(talents.clone());
+                }
+                if !gear.is_empty() {
+                    unit.gear = Some(gear.clone());
                 }
             }
             EventKind::UnitDied { base } => self.on_unit_died(base, t_ms),
@@ -331,6 +348,7 @@ impl PullBuilder {
             EventKind::CastStart { base, spell } => self.on_cast(base, spell, "start", t_ms),
             EventKind::CastSuccess { base, spell, adv } => {
                 self.on_cast(base, spell, "success", t_ms);
+                self.on_player_cast(base, spell, t_ms);
                 if let Some(adv) = adv {
                     let src_idx = base
                         .src_guid
@@ -609,6 +627,33 @@ impl PullBuilder {
             spell_id: spell.id,
             spell: spell.name.clone(),
             target,
+        });
+    }
+
+    /// `player_casts`: every successful cast by a real player unit (not pets/NPCs, which `is_player_type`
+    /// excludes), capped at [`PLAYER_CAST_CAP`]. `spell_id` 0 would be a malformed line, never a real spell;
+    /// skipped rather than uploading a cast the contract's `spell_id > 0` bound would reject outright.
+    fn on_player_cast(&mut self, base: &Base, spell: &types::SpellInfo, t_ms: i64) {
+        if !(1..=i32::MAX as u64).contains(&spell.id)
+            || spell.name.is_empty()
+            || spell.name.chars().count() > 100
+        {
+            return;
+        }
+        let Some(src_guid) = &base.src_guid else { return };
+        let src_idx = self.register(src_guid, base.src_name.as_deref(), base.src_flags);
+        if !types::is_player_type(self.units[src_idx].flags) {
+            return;
+        }
+        if self.player_casts.len() >= PLAYER_CAST_CAP {
+            self.player_casts_truncated = true;
+            return;
+        }
+        self.player_casts.push(PlayerCast {
+            t: t_ms.max(0) as u64,
+            unit: src_idx,
+            spell_id: spell.id,
+            spell: spell.name.clone(),
         });
     }
 
@@ -902,6 +947,20 @@ impl PullBuilder {
             })
             .collect();
 
+        let mut player_casts = self.player_casts;
+        player_casts.retain_mut(|cast| {
+            let Some(index) = old_to_new[cast.unit] else { return false };
+            if kinds[cast.unit] != UnitKind::Player {
+                return false;
+            }
+            cast.unit = index;
+            true
+        });
+        // The API requires chronological casts. Keep log order within a server tick.
+        if !player_casts.is_sorted_by_key(|cast| cast.t) {
+            player_casts.sort_by_key(|cast| cast.t);
+        }
+
         let dispels: Vec<Dispel> = self
             .dispels
             .into_iter()
@@ -967,6 +1026,8 @@ impl PullBuilder {
             tracks: Tracks { step_ms: TRACK_STEP_MS, units: tracks_units },
             deaths,
             damage_taken,
+            player_casts: Some(player_casts),
+            player_casts_truncated: self.player_casts_truncated,
             damage_hits: Some(damage_hits),
             debuffs,
             debuff_windows: Some(debuff_windows),
@@ -1063,6 +1124,8 @@ impl PullBuilder {
             },
             owner: if kind == UnitKind::Pet { owner } else { None },
             npc_id: if matches!(kind, UnitKind::Boss | UnitKind::Npc) { u.npc_id } else { None },
+            talents: if kind == UnitKind::Player { u.talents.clone() } else { None },
+            gear: if kind == UnitKind::Player { u.gear.clone() } else { None },
         }
     }
 }
@@ -1602,5 +1665,183 @@ mod debuff_window_tests {
         }))
         .unwrap();
         assert!(summary.debuff_windows.is_none());
+    }
+}
+
+#[cfg(test)]
+mod player_cast_tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use types::flags;
+
+    const PLAYER_FLAGS: u32 = flags::MINE | flags::TYPE_PLAYER;
+    const PET_FLAGS: u32 = flags::MINE | flags::TYPE_PET;
+
+    fn ts(ms: i64) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 1, 1).unwrap().and_hms_opt(20, 0, 0).unwrap()
+            + chrono::Duration::milliseconds(ms)
+    }
+
+    fn builder() -> PullBuilder {
+        PullBuilder::new(
+            "1.0.0".to_owned(),
+            "log.txt".to_owned(),
+            Some("Test Zone".to_owned()),
+            ts(0),
+            EncounterInfo {
+                id: 1,
+                name: "Boss".to_owned(),
+                difficulty: 1,
+                group_size: 1,
+                instance_id: 1,
+            },
+        )
+    }
+
+    fn finish(b: PullBuilder) -> PullSummary {
+        b.finish(&chrono::Local, true, 10_000, ts(10_000))
+    }
+
+    fn cast_success(
+        src_guid: &str,
+        src_name: &str,
+        src_flags: u32,
+        spell_id: u64,
+        spell_name: &str,
+        t_ms: i64,
+    ) -> Event {
+        Event {
+            ts: ts(t_ms),
+            kind: EventKind::CastSuccess {
+                base: Base {
+                    src_guid: Some(src_guid.to_owned()),
+                    src_name: Some(src_name.to_owned()),
+                    src_flags,
+                    src_raid_flags: 0,
+                    dst_guid: Some("Creature-0-1-1-1-1-00000001".to_owned()),
+                    dst_name: Some("Boss".to_owned()),
+                    dst_flags: flags::HOSTILE,
+                    dst_raid_flags: 0,
+                },
+                spell: types::SpellInfo { id: spell_id, name: spell_name.to_owned(), school: 1 },
+                adv: None,
+            },
+        }
+    }
+
+    #[test]
+    fn captures_successful_player_casts_in_order_with_remapped_unit_indices() {
+        let mut b = builder();
+        b.on_event(&cast_success("Player-1", "P1", PLAYER_FLAGS, 100, "Fireball", 1000));
+        b.on_event(&cast_success("Player-1", "P1", PLAYER_FLAGS, 101, "Frostbolt", 2000));
+        let summary = finish(b);
+        let casts = summary.player_casts.expect("populated for a fresh capture");
+        assert!(!summary.player_casts_truncated);
+        assert_eq!(casts.len(), 2);
+        assert_eq!(casts[0].t, 1000);
+        assert_eq!(casts[0].spell_id, 100);
+        assert_eq!(casts[0].spell, "Fireball");
+        assert_eq!(summary.units[casts[0].unit].name, "P1");
+        assert_eq!(casts[1].t, 2000);
+        assert_eq!(casts[1].spell_id, 101);
+    }
+
+    #[test]
+    fn delayed_casts_are_sorted_without_reordering_simultaneous_spells() {
+        let mut b = builder();
+        for (id, t) in [(23, 2500), (13, 2500), (33, 1000)] {
+            b.on_event(&cast_success("Player-1", "P1", PLAYER_FLAGS, id, "Spell", t));
+        }
+        let casts = finish(b).player_casts.unwrap();
+        assert_eq!(casts.iter().map(|c| c.spell_id).collect::<Vec<_>>(), [33, 23, 13]);
+    }
+
+    #[test]
+    fn excludes_pet_and_npc_casts() {
+        let mut b = builder();
+        b.on_event(&cast_success(
+            "Creature-0-1-1-1-2-00000002",
+            "Pet",
+            PET_FLAGS,
+            200,
+            "Bite",
+            500,
+        ));
+        let summary = finish(b);
+        assert!(
+            summary.player_casts.unwrap().is_empty(),
+            "player_casts is players only, pets/NPCs are excluded"
+        );
+    }
+
+    #[test]
+    fn excludes_casts_with_spell_id_zero() {
+        let mut b = builder();
+        b.on_event(&cast_success("Player-1", "P1", PLAYER_FLAGS, 0, "Garbage", 500));
+        let summary = finish(b);
+        assert!(summary.player_casts.unwrap().is_empty(), "contract requires spell_id > 0");
+    }
+
+    #[test]
+    fn zero_casts_still_populates_the_field_for_a_fresh_capture() {
+        let summary = finish(builder());
+        let casts = summary.player_casts.expect("None only means pre-feature history");
+        assert!(casts.is_empty());
+        assert!(!summary.player_casts_truncated);
+    }
+
+    #[test]
+    fn caps_at_player_cast_cap_and_flags_truncation() {
+        let total_fed = PLAYER_CAST_CAP + 50;
+        let mut b = builder();
+        for i in 0..total_fed {
+            b.on_event(&cast_success("Player-1", "P1", PLAYER_FLAGS, 1, "Spell", i as i64));
+        }
+        let summary = finish(b);
+        let casts = summary.player_casts.unwrap();
+        assert_eq!(casts.len(), PLAYER_CAST_CAP);
+        assert!(summary.player_casts_truncated);
+    }
+
+    /// A pull queued before this field existed deserializes with `player_casts: None`, not an error.
+    #[test]
+    fn legacy_json_without_the_field_deserializes_to_none() {
+        let summary: PullSummary = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "source": {"companion_version": "0.9.0", "log_file": "x.txt", "build": "1.60.1",
+                        "logger": {"guid": "Player-1", "name": "Coffee"}},
+            "encounter": {"id": 1, "name": "Boss", "difficulty": 1, "group_size": 5, "instance_id": 33,
+                          "zone": "Keep", "success": true, "fight_ms": 1000},
+            "started_at": "2026-12-11T00:00:00Z",
+            "ended_at": "2026-12-11T00:00:01Z",
+            "boss_hp_pct_end": 0.0,
+            "units": [],
+            "tracks": {"step_ms": 500, "units": {}},
+            "deaths": [],
+            "damage_taken": [],
+            "debuffs": [],
+            "enemy_casts": [],
+            "interrupts": [],
+            "dispels": [],
+            "totals": [],
+            "boss_hp": [],
+            "events_parsed": 0
+        }))
+        .unwrap();
+        assert!(summary.player_casts.is_none());
+        assert!(!summary.player_casts_truncated, "missing field defaults to false");
+    }
+
+    /// Old queued JSON with a player unit missing the new `talents`/`gear` fields still deserializes.
+    #[test]
+    fn legacy_unit_json_without_talents_or_gear_deserializes_to_none() {
+        let unit: Unit = serde_json::from_value(serde_json::json!({
+            "guid": "Player-1",
+            "name": "Coffee",
+            "kind": "player"
+        }))
+        .unwrap();
+        assert!(unit.talents.is_none());
+        assert!(unit.gear.is_none());
     }
 }

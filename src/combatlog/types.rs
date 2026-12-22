@@ -114,6 +114,12 @@ pub enum EventKind {
         guid: String,
         spec: Option<u32>,
         ilvl: Option<f64>,
+        /// `(nodeId, entryId, rank)` triples from the talent list, capped and validated per the contract
+        /// (`nodeId >= 1`, `rank` 1..=5, unique `nodeId`); empty on an older log shape with no talent list.
+        talents: Vec<TalentRow>,
+        /// `(slot, itemId, enchantId)` triples for nonzero gear slots (`slot` 1..=19, the WoW inventory
+        /// slot); empty on an older log shape with no gear list.
+        gear: Vec<GearRow>,
     },
     UnitDied {
         base: Base,
@@ -204,6 +210,14 @@ pub struct PullSummary {
     pub tracks: Tracks,
     pub deaths: Vec<Death>,
     pub damage_taken: Vec<DamageTaken>,
+    /// Ordered successful player spell casts, for per-player rotation review. `None`/absent on pulls
+    /// recorded before this field existed; always populated (possibly with zero casts) on pulls recorded
+    /// since, capped at [`crate::combatlog::summary::PullBuilder`]'s retention limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_casts: Option<Vec<PlayerCast>>,
+    /// `true` if more successful player casts occurred than the retention cap kept in `player_casts`.
+    #[serde(default)]
+    pub player_casts_truncated: bool,
     /// Individual incoming player hits, for the survivor timeline. `None`/absent on pulls recorded before
     /// this field existed; always populated (possibly with zero hits) on pulls recorded since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -271,6 +285,31 @@ pub struct Unit {
     pub owner: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub npc_id: Option<u64>,
+    /// `(nodeId, entryId, rank)` triples from `COMBATANT_INFO`, player units only. `None`/absent on pulls
+    /// recorded before this field existed, on non-player units, or when the log carried no talent list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talents: Option<Vec<TalentRow>>,
+    /// `(slot, itemId, enchantId)` triples from `COMBATANT_INFO`, player units only, nonzero items only.
+    /// `None`/absent on pulls recorded before this field existed, on non-player units, or when the log
+    /// carried no gear list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gear: Option<Vec<GearRow>>,
+}
+
+/// One entry in `units[].talents`: `(nodeId, entryId, rank)` from `COMBATANT_INFO`'s talent list.
+pub type TalentRow = (u32, u32, u8);
+
+/// One entry in `units[].gear`: `(slot, itemId, enchantId)` from `COMBATANT_INFO`'s gear list. `slot` is the
+/// WoW inventory slot (1-19); `enchantId` is 0 when the item carries no enchant.
+pub type GearRow = (u8, u32, u32);
+
+/// One entry in `player_casts`: a successful player spell cast, in cast order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlayerCast {
+    pub t: u64,
+    pub unit: usize,
+    pub spell_id: u64,
+    pub spell: String,
 }
 
 /// One track sample: `[t, posX, posY, hp_pct, uiMapID]` (ms from START, world yards, percent, the map/floor id).
