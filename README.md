@@ -120,7 +120,10 @@ timeline can show when a debuff was actually up, not just its total uptime. Turn
 boss pulls for review** in Settings → Sync (on by default). Turn on **Notify when a boss pull uploads** there for
 a desktop notification.
 
-**PUG mode:** off by default, for pickup runs that aren't guild content. Turn on **PUG mode** in Settings → Sync
+**PUGs:** the site sorts raids by itself. If fewer than half the group is in the guild, the pull goes to your own
+**My PUGs** list. If it guesses wrong, open [Pull reviews](https://sidequest-guild.com/pulls/) and move the night.
+
+**PUG mode:** off by default, to mark a run as a PUG whoever is in it. Turn on **PUG mode** in Settings → Sync
 before a pickup pull and back off afterward: every pull that *starts* while it's on is tagged as a pickup run, so
 its review link is unlisted and shareable but never posted to the guild or indexed with your guild's pulls.
 Flipping it mid-pull only affects pulls that open afterward; a pull already in progress keeps the scope it

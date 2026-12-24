@@ -11,8 +11,8 @@ use super::parser::{npc_id_from_guid, player_short_name};
 use super::types::{
     self, Advanced, Base, DamageHit, DamageHits, DamageTaken, Death, DebuffUptime, DebuffWindow,
     Dispel, Encounter, EnemyCast, Event, EventKind, GearRow, Interrupt, KillingBlow, Logger,
-    PlayerCast, PullSummary, RecapRow, Source, TalentRow, TrackRow, Tracks, Unit, UnitKind,
-    UnitTotals,
+    PlayerCast, PullSummary, RecapRow, Source, TalentRow, Timeline, TrackRow, Tracks, Unit,
+    UnitKind, UnitTotals,
 };
 
 const TRACK_STEP_MS: u64 = 500;
@@ -32,6 +32,9 @@ const DEBUFF_WINDOW_CAP: usize = 4096;
 /// Retention cap for `player_casts` per the contract: beyond this, `player_casts_truncated` is set instead
 /// of growing the row further.
 const PLAYER_CAST_CAP: usize = 16_384;
+const TIMELINE_STEP_MS: u64 = 1000;
+/// Two hours of `timeline` steps, the most the site takes. Anything later is left off the graph.
+const TIMELINE_CAP: usize = 7200;
 /// `SWING_DAMAGE` / `SWING_DAMAGE_LANDED` twins land within ~0.11s of each other per the verified doc; 250ms
 /// gives slack without risking pairing unrelated hits of the same amount.
 const SWING_TWIN_WINDOW_MS: i64 = 250;
@@ -153,7 +156,18 @@ pub struct PullBuilder {
     /// `finish`'s `PullSummary.pug`. `false` (the default) means an ordinary guild pull.
     pug: bool,
 
+    /// Group totals per [`TIMELINE_STEP_MS`]: damage done, healing done, damage taken.
+    timeline: Vec<[u64; 3]>,
+
     events_parsed: u64,
+}
+
+/// Which of [`PullBuilder::timeline`]'s three totals an amount belongs to.
+#[derive(Clone, Copy)]
+enum Series {
+    DamageDone,
+    HealingDone,
+    DamageTaken,
 }
 
 /// The handful of fields `ENCOUNTER_START` carries, bundled so [`PullBuilder::new`] stays under clippy's
@@ -208,6 +222,7 @@ impl PullBuilder {
             player_casts: Vec::new(),
             player_casts_truncated: false,
             pug: false,
+            timeline: Vec::new(),
             events_parsed: 0,
         }
     }
@@ -499,6 +514,13 @@ impl PullBuilder {
         if let Some(src) = src_idx {
             self.units[src].damage_done += amount;
         }
+        let from_group = src_idx.is_some_and(|i| types::is_group(self.units[i].flags));
+        let to_group = dst_idx.is_some_and(|i| types::is_group(self.units[i].flags));
+        if from_group && !to_group {
+            self.add_to_timeline(Series::DamageDone, amount, t_ms);
+        } else if to_group && !from_group {
+            self.add_to_timeline(Series::DamageTaken, amount, t_ms);
+        }
         if let Some(dst) = dst_idx {
             self.units[dst].damage_taken_total += amount;
             let total = &mut self.units[dst].mitigation;
@@ -621,7 +643,21 @@ impl PullBuilder {
         if let Some(src) = src_idx {
             self.units[src].healing_done += amount;
             self.units[src].overhealing += overhealing;
+            if types::is_group(self.units[src].flags) {
+                self.add_to_timeline(Series::HealingDone, amount, t_ms);
+            }
         }
+    }
+
+    fn add_to_timeline(&mut self, series: Series, amount: i64, t_ms: i64) {
+        let step = (t_ms.max(0) as u64 / TIMELINE_STEP_MS) as usize;
+        if amount <= 0 || step >= TIMELINE_CAP {
+            return;
+        }
+        if step >= self.timeline.len() {
+            self.timeline.resize(step + 1, [0; 3]);
+        }
+        self.timeline[step][series as usize] += amount as u64;
     }
 
     fn on_cast(&mut self, base: &Base, spell: &types::SpellInfo, event_name: &str, t_ms: i64) {
@@ -1054,6 +1090,24 @@ impl PullBuilder {
             dispels,
             totals,
             boss_hp,
+            timeline: Some(Timeline {
+                step_ms: TIMELINE_STEP_MS,
+                damage_done: self
+                    .timeline
+                    .iter()
+                    .map(|step| step[Series::DamageDone as usize])
+                    .collect(),
+                healing_done: self
+                    .timeline
+                    .iter()
+                    .map(|step| step[Series::HealingDone as usize])
+                    .collect(),
+                damage_taken: self
+                    .timeline
+                    .iter()
+                    .map(|step| step[Series::DamageTaken as usize])
+                    .collect(),
+            }),
             events_parsed: self.events_parsed,
             pug: self.pug.then_some(true),
         }
@@ -1238,6 +1292,36 @@ mod damage_hits_tests {
     /// Incoming hit on group player `Player-1` from `src_guid` (`None` for an unknown source).
     fn hit(src_guid: Option<&str>, spell_id: u64, amount: i64, t_ms: i64) -> Event {
         hit_on("Player-1", "Victim", PLAYER_FLAGS, src_guid, spell_id, amount, t_ms)
+    }
+
+    #[test]
+    fn timeline_splits_group_damage_from_damage_taken_by_the_second() {
+        const BOSS_FLAGS: u32 = flags::HOSTILE | flags::TYPE_NPC;
+        let mut b = builder();
+        b.on_event(&hit_on("Creature-1", "Boss", BOSS_FLAGS, Some("Player-2"), 5, 100, 200));
+        b.on_event(&hit_on("Creature-1", "Boss", BOSS_FLAGS, Some("Player-2"), 5, 50, 900));
+        b.on_event(&hit(None, 5, 30, 2500)); // falling, lava: nobody's damage
+        b.on_event(&hit(Some("Player-2"), 5, 999, 2600)); // friendly fire is neither
+        b.on_event(&hit_on("Creature-1", "Boss", BOSS_FLAGS, Some("Player-2"), 5, 7, 99_999_999));
+        let base = Base {
+            src_guid: Some("Player-1".to_owned()),
+            src_flags: PLAYER_FLAGS,
+            dst_guid: Some("Player-2".to_owned()),
+            dst_flags: PLAYER_FLAGS,
+            ..Base::default()
+        };
+        let spell = types::SpellInfo { id: 9, name: "Heal".to_owned(), school: 2 };
+        let kind = EventKind::Heal { base, spell, adv: None, amount: 40, overhealing: 60 };
+        b.on_event(&Event { ts: ts(1000), kind });
+        assert_eq!(
+            finish(b).timeline,
+            Some(Timeline {
+                step_ms: 1000,
+                damage_done: vec![150, 0, 0],
+                healing_done: vec![0, 40, 0],
+                damage_taken: vec![0, 0, 30],
+            })
+        );
     }
 
     #[test]

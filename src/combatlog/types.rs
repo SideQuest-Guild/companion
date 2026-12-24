@@ -233,6 +233,10 @@ pub struct PullSummary {
     pub dispels: Vec<Dispel>,
     pub totals: Vec<UnitTotals>,
     pub boss_hp: Vec<(u64, f64)>,
+    /// The whole group's damage, healing and damage taken in each step of the fight, for the report's graph.
+    /// `None`/absent on pulls recorded before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<Timeline>,
     pub events_parsed: u64,
     /// `true` only for an opt-in pickup-run upload (`--upload-log --pug`, or the PUG toggle before a live
     /// pull); omitted entirely (not `false`) for an ordinary guild pull, so a server that rejects unknown
@@ -240,6 +244,16 @@ pub struct PullSummary {
     /// with an unlisted/shareable review URL and no guild-facing posts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pug: Option<bool>,
+}
+
+/// `timeline`: three series of equal length, one entry per `step_ms` from `ENCOUNTER_START`. Damage done leaves
+/// out hits on the group itself; damage taken counts only hits from outside it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Timeline {
+    pub step_ms: u64,
+    pub damage_done: Vec<u64>,
+    pub healing_done: Vec<u64>,
+    pub damage_taken: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
