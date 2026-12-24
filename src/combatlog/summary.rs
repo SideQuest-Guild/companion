@@ -351,9 +351,8 @@ impl PullBuilder {
                     self.units[idx].owner_guid.get_or_insert_with(|| src.clone());
                 }
             }
-            EventKind::Damage { base, spell, adv, amount, overkill, mitigation, raw } => {
-                self.on_damage(base, spell, adv.as_ref(), *amount, *overkill, *mitigation, raw, t_ms)
-            }
+            EventKind::Damage { base, spell, adv, amount, overkill, mitigation, raw } => self
+                .on_damage(base, spell, adv.as_ref(), *amount, *overkill, *mitigation, raw, t_ms),
             EventKind::Heal { base, adv, amount, overhealing, .. } => {
                 self.on_heal(base, adv.as_ref(), *amount, *overhealing, t_ms)
             }

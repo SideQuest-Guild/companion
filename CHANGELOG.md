@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.15.0 (2026-12-24)
+
+### New
+
+- Add pickup logging, mitigation and opt-in launchers for Forever Logs and Warcraft Logs
+- Replay saved combat logs with `--upload-log`. Add `--pug` to keep the file out of guild reports.
+- Restore recorded raid cooldowns from the latest pull recap.
+
 ## v0.14.0 (2026-12-22)
 
 ### New
