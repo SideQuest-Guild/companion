@@ -45,6 +45,10 @@ pub struct WatcherConfig {
     pub wow_roots: Vec<PathBuf>,
     pub auto_detect: bool,
     pub notify_on_pull_upload: bool,
+    /// Opt-in: tag every pull this watcher closes as a pickup run (`PullSummary.pug`) instead of an
+    /// ordinary guild pull. Applied to each log's [`Segmenter`] every poll, so toggling it live only
+    /// changes scope for pulls that open afterward (see [`Segmenter::set_pug`]).
+    pub pug: bool,
 }
 
 /// Reported back to `sync.rs`'s `Engine`, which folds it into `Snapshot` and calls `publish()`.
@@ -167,6 +171,7 @@ async fn poll_all(
     let mut watching_file: Option<String> = None;
 
     for watched_log in watched.values_mut() {
+        watched_log.segmenter.set_pug(cfg.pug);
         match watched_log.tailer.poll() {
             Ok(result) => {
                 if let Some(switched) = &result.switched_file {
@@ -390,7 +395,7 @@ async fn attempt_upload(req: UploadAttempt) {
     }
 }
 
-fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
+pub(super) fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(data)?;
     encoder.finish()
@@ -489,7 +494,25 @@ fn build_recap(detail: &api::PullDetail) -> pull_recap::PullRecap {
             })
             .collect(),
     };
+    let mut last_casts = std::collections::BTreeMap::new();
+    // The addon knows which ranks share a cooldown. Keep just the latest
+    // successful use of each rank, not the entire rotation.
+    for cast in detail.summary.player_casts.as_deref().unwrap_or_default() {
+        let Some(unit) = detail.summary.units.get(cast.unit) else {
+            continue;
+        };
+        if unit.guid.is_empty() || cast.t > detail.fight_ms.max(0) as u64 {
+            continue;
+        }
+        let at = (detail.started_at.timestamp_millis() + cast.t as i64) / 1000;
+        last_casts
+            .entry(cast.unit)
+            .or_insert_with(|| (unit.guid.clone(), std::collections::BTreeMap::new()))
+            .1
+            .insert(cast.spell_id, at);
+    }
     pull_recap::PullRecap {
+        last_casts: last_casts.into_values().collect(),
         id: detail.id.clone(),
         url: detail.url.clone(),
         encounter: detail.encounter_name.clone(),
@@ -507,4 +530,36 @@ fn build_recap(detail: &api::PullDetail) -> pull_recap::PullRecap {
 fn format_mmss(ms: i64) -> String {
     let total_secs = ms.max(0) / 1000;
     format!("{}:{:02}", total_secs / 60, total_secs % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pull_recap_keeps_latest_cast_by_guid_at_server_time() {
+        let detail: api::PullDetail = serde_json::from_value(serde_json::json!({
+            "id": "example", "url": "https://example.org/", "encounter_name": "Ala'ro",
+            "started_at": "2026-12-22T08:06:08.324Z", "attempt": 7, "fight_ms": 368709,
+            "success": false, "review_status": "skipped",
+            "summary": {
+                "units": [{"name": "Oak", "guid": "Player-1"}, {"name": "Oak", "guid": "Player-2"}],
+                "player_casts": [
+                    {"t": 1200, "unit": 1, "spell_id": 29166, "spell": "Innervate"},
+                    {"t": 149581, "unit": 0, "spell_id": 20748, "spell": "Rebirth"},
+                    {"t": 367888, "unit": 1, "spell_id": 29166, "spell": "Innervate"}
+                ]
+            }
+        }))
+        .unwrap();
+        let recap = build_recap(&detail);
+        let dir = tempfile::tempdir().unwrap();
+        pull_recap::write(dir.path(), &recap).unwrap();
+        let lua = std::fs::read_to_string(
+            dir.path().join("Interface/AddOns/SideQuest_Inbox/PullRecap.lua"),
+        )
+        .unwrap();
+        assert!(lua.contains(r#"["Player-1"] = { [20748] = 1797926917, }"#));
+        assert!(lua.contains(r#"["Player-2"] = { [29166] = 1797927136, }"#));
+    }
 }

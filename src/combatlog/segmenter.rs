@@ -47,6 +47,11 @@ pub struct Segmenter {
     build: Option<String>,
     last_event_ts: Option<NaiveDateTime>,
     last_wall: Instant,
+    /// Opt-in pickup-run scope for the *next* `ENCOUNTER_START` this segmenter sees; set via
+    /// [`Self::set_pug`] from the current watcher config/CLI flag. Captured into the open pull's
+    /// `PullBuilder` the instant it opens, then left alone for that pull's lifetime even if this flips
+    /// mid-fight (e.g. the user toggles PUG mode in settings while a pull is already running).
+    pug: bool,
 }
 
 impl Segmenter {
@@ -60,7 +65,14 @@ impl Segmenter {
             build: None,
             last_event_ts: None,
             last_wall: Instant::now(),
+            pug: false,
         }
+    }
+
+    /// Sets the pickup-run scope that the next `ENCOUNTER_START` will capture. Safe to call every poll
+    /// tick with the live setting/flag; only takes effect for a pull that opens after the call.
+    pub fn set_pug(&mut self, pug: bool) {
+        self.pug = pug;
     }
 
     /// Feed one parsed event, in file order. Returns every pull this event closed (normally 0 or 1; 2 only
@@ -125,6 +137,7 @@ impl Segmenter {
                     },
                 );
                 builder.set_build(self.build.clone());
+                builder.set_pug(self.pug);
                 self.open = Some(OpenEncounter {
                     builder,
                     started_at_log: event.ts,
@@ -218,6 +231,53 @@ mod tests {
 
     fn end(name: &str, ts: &str, success: bool, fight_ms: u64) -> Event {
         ev(&format!(r#"{ts}  ENCOUNTER_END,1,"{name}",1,5,{},{fight_ms}"#, i32::from(success)))
+    }
+
+    /// Feeds the tail event (+2s past `end_ts`, "%H:%M:%S.0000" style timestamp) that actually closes a
+    /// pull whose `ENCOUNTER_END` already landed, matching `closes_on_end_plus_tail`'s pattern.
+    fn tail(after_ts: &str) -> Event {
+        ev(&format!("{after_ts}  ZONE_CHANGE,0,\"Nowhere\",0"))
+    }
+
+    #[test]
+    fn pug_defaults_to_a_guild_pull() {
+        let mut seg = Segmenter::new("0.9.0", "WoWCombatLog-test.txt");
+        assert!(seg.feed(start("Boss", "11/16/2026 23:00:00.0000")).is_empty());
+        assert!(seg.feed(end("Boss", "11/16/2026 23:00:10.0000", true, 10000)).is_empty());
+        let closed = seg.feed(tail("11/16/2026 23:00:12.5000"));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].pug, None, "ordinary guild pull must omit the field");
+    }
+
+    #[test]
+    fn pug_set_before_encounter_start_tags_the_pull() {
+        let mut seg = Segmenter::new("0.9.0", "WoWCombatLog-test.txt");
+        seg.set_pug(true);
+        assert!(seg.feed(start("Boss", "11/16/2026 23:00:00.0000")).is_empty());
+        assert!(seg.feed(end("Boss", "11/16/2026 23:00:10.0000", true, 10000)).is_empty());
+        let closed = seg.feed(tail("11/16/2026 23:00:12.5000"));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].pug, Some(true));
+    }
+
+    #[test]
+    fn pug_toggled_mid_pull_does_not_retag_the_open_pull() {
+        let mut seg = Segmenter::new("0.9.0", "WoWCombatLog-test.txt");
+        assert!(seg.feed(start("Boss", "11/16/2026 23:00:00.0000")).is_empty());
+        // Flipping PUG mode on after the pull already opened (e.g. the user toggles Settings mid-fight)
+        // must not retroactively tag the pull already in flight.
+        seg.set_pug(true);
+        assert!(seg.feed(end("Boss", "11/16/2026 23:00:10.0000", true, 10000)).is_empty());
+        let closed = seg.feed(tail("11/16/2026 23:00:12.5000"));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].pug, None);
+
+        // The *next* pull opens after the toggle, so it does get tagged.
+        assert!(seg.feed(start("Boss 2", "11/16/2026 23:01:00.0000")).is_empty());
+        assert!(seg.feed(end("Boss 2", "11/16/2026 23:01:10.0000", true, 10000)).is_empty());
+        let closed2 = seg.feed(tail("11/16/2026 23:01:12.5000"));
+        assert_eq!(closed2.len(), 1);
+        assert_eq!(closed2[0].pug, Some(true));
     }
 
     #[test]

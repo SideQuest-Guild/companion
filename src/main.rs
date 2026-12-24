@@ -33,12 +33,41 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|value| sidequest_companion::ui::app::Page::from_flag(value));
     let quit_flag = args.iter().any(|a| a == "--quit");
+    let upload_log = args.iter().position(|a| a == "--upload-log").and_then(|i| args.get(i + 1));
 
     init_logging();
 
     if quit_flag {
         // The Windows installer and uninstaller run this to close the app before replacing it.
         std::process::exit(if quit_running_instance() { 0 } else { 1 });
+    }
+
+    if let Some(path) = upload_log {
+        // Manual upload of every boss pull in one combat log file; results go to stdout and the log file.
+        let dry_run = args.iter().any(|a| a == "--dry-run");
+        // Opt-in: tags every pull in this file as a pickup run (unlisted review, not posted to the guild).
+        // Default stays off so a plain `--upload-log` always behaves as an ordinary guild upload.
+        let pug = args.iter().any(|a| a == "--pug");
+        let result = tokio::runtime::Runtime::new().map_err(anyhow::Error::from).and_then(|rt| {
+            rt.block_on(sidequest_companion::combatlog::replay::upload_log(
+                std::path::Path::new(path),
+                dry_run,
+                pug,
+            ))
+        });
+        let code = match result {
+            Ok(0) => 0,
+            Ok(failed) => {
+                tracing::warn!("{failed} pull(s) were not uploaded");
+                1
+            }
+            Err(err) => {
+                tracing::error!("--upload-log failed: {err:#}");
+                1
+            }
+        };
+        flush_logs();
+        std::process::exit(code);
     }
 
     if !demo && send_to_running_instance(b"show\n").is_some() {
@@ -78,8 +107,15 @@ fn main() {
     });
 }
 
-static LOG_GUARD: std::sync::OnceLock<tracing_appender::non_blocking::WorkerGuard> =
-    std::sync::OnceLock::new();
+static LOG_GUARD: std::sync::Mutex<Option<tracing_appender::non_blocking::WorkerGuard>> =
+    std::sync::Mutex::new(None);
+
+/// Writes out the file log's buffered lines; call before `std::process::exit`, which skips that.
+fn flush_logs() {
+    if let Ok(mut guard) = LOG_GUARD.lock() {
+        guard.take();
+    }
+}
 
 fn init_logging() {
     use tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, util::SubscriberInitExt as _};
@@ -89,7 +125,9 @@ fn init_logging() {
         let (writer, guard) = tracing_appender::non_blocking(file_appender);
         // The guard must outlive the process for buffered logs to flush; this runs once at startup
         // and owns it in a process-lifetime static rather than leaking an allocation.
-        let _ = LOG_GUARD.set(guard);
+        if let Ok(mut slot) = LOG_GUARD.lock() {
+            *slot = Some(guard);
+        }
         tracing_subscriber::fmt::layer().with_writer(writer).with_ansi(false)
     });
 

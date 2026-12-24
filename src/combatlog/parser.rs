@@ -5,7 +5,7 @@
 
 use chrono::NaiveDateTime;
 
-use super::types::{Advanced, Base, Event, EventKind, GearRow, SpellInfo, TalentRow};
+use super::types::{Advanced, Base, Event, EventKind, GearRow, Mitigation, SpellInfo, TalentRow};
 
 /// One parsed line, or a note that it could not be read.
 #[derive(Debug, Clone, PartialEq)]
@@ -463,6 +463,17 @@ fn parse_cleu(ts: NaiveDateTime, name: &str, tokens: &[String]) -> LineResult {
     }
 }
 
+// V22: effective, raw, overkill, school, resisted, blocked, absorbed, crit, glancing, crushing.
+fn mitigation(fields: &[String], melee: bool) -> Mitigation {
+    let amount = |i: usize| int_field(&fields[i]).unwrap_or(0).max(0) as u64;
+    Mitigation {
+        resisted: amount(4),
+        blocked: amount(5),
+        absorbed: amount(6),
+        melee_hits: u64::from(melee),
+    }
+}
+
 fn parse_swing_damage(
     ts: NaiveDateTime,
     raw: &'static str,
@@ -480,7 +491,15 @@ fn parse_swing_damage(
     let spell = SpellInfo { id: MELEE_SPELL_ID, name: MELEE_SPELL_NAME.to_owned(), school: 1 };
     LineResult::Event(Event {
         ts,
-        kind: EventKind::Damage { base, spell, adv: Some(adv), amount, overkill, raw },
+        kind: EventKind::Damage {
+            base,
+            spell,
+            adv: Some(adv),
+            amount,
+            overkill,
+            mitigation: mitigation(rest2, true),
+            raw,
+        },
     })
 }
 
@@ -504,6 +523,7 @@ fn parse_spell_damage(ts: NaiveDateTime, base: Base, rest: &[String]) -> LineRes
             adv: Some(adv),
             amount,
             overkill,
+            mitigation: mitigation(rest2, false),
             raw: "SPELL_DAMAGE",
         },
     })
@@ -532,6 +552,7 @@ fn parse_env_damage(ts: NaiveDateTime, base: Base, rest: &[String]) -> LineResul
             adv: Some(adv),
             amount,
             overkill,
+            mitigation: mitigation(rest2, false),
             raw: "ENVIRONMENTAL_DAMAGE",
         },
     })

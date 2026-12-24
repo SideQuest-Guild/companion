@@ -105,7 +105,28 @@ mod tests {
         assert_eq!(pending[0].1.encounter.name, "Boss");
         assert!(pending[0].1.damage_hits.is_none(), "pre-feature fixture has no damage_hits");
         assert!(pending[0].1.debuff_windows.is_none(), "pre-feature fixture has no debuff_windows");
+        assert_eq!(pending[0].1.pug, None, "pre-feature fixture has no pug field");
         remove(dir.path(), &hash).unwrap();
         assert!(load_pending(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn pug_pull_round_trips_and_omits_the_field_when_false() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let guild = sample();
+        let hash = enqueue(dir.path(), &guild).unwrap();
+        let on_disk = std::fs::read_to_string(dir.path().join(format!("{hash}.json"))).unwrap();
+        assert!(!on_disk.contains("\"pug\""), "guild pull must not serialize an unknown pug field");
+        remove(dir.path(), &hash).unwrap();
+
+        let mut pug = sample();
+        pug.pug = Some(true);
+        let hash = enqueue(dir.path(), &pug).unwrap();
+        let on_disk = std::fs::read_to_string(dir.path().join(format!("{hash}.json"))).unwrap();
+        assert!(on_disk.contains("\"pug\":true"));
+        let pending = load_pending(dir.path());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.pug, Some(true));
     }
 }

@@ -136,6 +136,7 @@ pub enum EventKind {
         adv: Option<Advanced>,
         amount: i64,
         overkill: i64,
+        mitigation: Mitigation,
         /// The raw event name, used to pair `SWING_DAMAGE`/`SWING_DAMAGE_LANDED` twins.
         raw: &'static str,
     },
@@ -233,6 +234,12 @@ pub struct PullSummary {
     pub totals: Vec<UnitTotals>,
     pub boss_hp: Vec<(u64, f64)>,
     pub events_parsed: u64,
+    /// `true` only for an opt-in pickup-run upload (`--upload-log --pug`, or the PUG toggle before a live
+    /// pull); omitted entirely (not `false`) for an ordinary guild pull, so a server that rejects unknown
+    /// fields still accepts guild uploads unchanged. The server indexes a `pug` pull only to its uploader,
+    /// with an unlisted/shareable review URL and no guild-facing posts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pug: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -439,6 +446,15 @@ pub struct Dispel {
     pub extra_spell: String,
 }
 
+/// Explicit amounts prevented on landed damage events. Does not include armor, misses or full absorbs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Mitigation {
+    pub resisted: u64,
+    pub blocked: u64,
+    pub absorbed: u64,
+    pub melee_hits: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnitTotals {
     pub unit: usize,
@@ -446,4 +462,6 @@ pub struct UnitTotals {
     pub healing_done: i64,
     pub overhealing: i64,
     pub damage_taken: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mitigation: Option<Mitigation>,
 }

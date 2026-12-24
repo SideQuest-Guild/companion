@@ -377,10 +377,12 @@ pub struct PullDetailCallout {
     pub text: String,
 }
 
-/// `PullSummary.units[]`, just the field the deaths-only fallback recap needs.
+/// Player identity for cast history and the deaths-only fallback recap.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PullDetailUnit {
     pub name: String,
+    #[serde(default)]
+    pub guid: String,
 }
 
 /// `PullSummary.deaths[].killing_blow`, just the field the deaths-only fallback recap needs.
@@ -397,13 +399,14 @@ pub struct PullDetailDeath {
     pub killing_blow: Option<PullDetailKillingBlow>,
 }
 
-/// `PullDetail.summary`, just the fields the deaths-only fallback recap needs.
+/// `PullDetail.summary`, just the fields the in-game recap needs.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PullDetailSummary {
     #[serde(default)]
     pub units: Vec<PullDetailUnit>,
     #[serde(default)]
     pub deaths: Vec<PullDetailDeath>,
+    pub player_casts: Option<Vec<crate::combatlog::types::PlayerCast>>,
 }
 
 /// Response for `GET {site}/api/pulls/{id}` (public, no auth, unguessable id): just the fields the after-pull

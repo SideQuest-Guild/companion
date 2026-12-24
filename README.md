@@ -107,6 +107,9 @@ boss fight, Companion waits a few seconds for late hits and uploads a short summ
 entries, so the upload may not happen immediately. **Overview** shows whether Companion found the log and links
 to the replay. The [pull list](https://sidequest-guild.com/pulls/) and Discord post update when analysis finishes.
 
+The in-game recap includes the last successful cast of each spell per player. Plane uses those timestamps
+at login or `/reload` to recover missed raid cooldowns without restarting them from the time you reload.
+
 **What's uploaded:** only a summary built from the fight between `ENCOUNTER_START` and `ENCOUNTER_END` --
 positions, health, deaths, damage taken, debuffs, enemy casts, interrupts and dispels -- never the raw combat log
 file, and never anything from outside a boss pull (trash, downtime between pulls, or your General chat). The
@@ -117,13 +120,43 @@ timeline can show when a debuff was actually up, not just its total uptime. Turn
 boss pulls for review** in Settings → Sync (on by default). Turn on **Notify when a boss pull uploads** there for
 a desktop notification.
 
-**Turning on Advanced Combat Logging:** the review needs positions and health, which only Advanced Combat Logging
-records. Type `/combatlog` in game, or turn it on for good under **Options → Network → Advanced Combat Logging**.
+**PUG mode:** off by default, for pickup runs that aren't guild content. Turn on **PUG mode** in Settings → Sync
+before a pickup pull and back off afterward: every pull that *starts* while it's on is tagged as a pickup run, so
+its review link is unlisted and shareable but never posted to the guild or indexed with your guild's pulls.
+Flipping it mid-pull only affects pulls that open afterward; a pull already in progress keeps the scope it
+started with. Ordinary guild pulls never send this tag.
+
+**Uploading a log by hand:** Companion only uploads pulls as they happen. To upload a raid night it missed, run
+it with `--upload-log` and the combat log file, for example
+`"SideQuest Companion.exe" --upload-log "C:\...\_forever_\Logs\WoWCombatLog-121625_201502.txt"`. It uploads
+every boss pull in that file with your sync token and exits; pulls the site already has are skipped. Add
+`--dry-run` to only list them, or `--pug` to tag every pull in the file as a pickup run (the file is one run, so
+unlike the Settings toggle this is all-or-nothing per file). Each pull's zone, boss and the site's answer go to
+the log file (see [Settings and logs](#settings-and-logs)), so a pull the site turns down says why.
+
+**Turning on Advanced Combat Logging:** enable **Options → Network → Advanced Combat Logging** for positions
+and health. If recording is not already active, type `/combatlog` in game to start writing the log.
 If it's off, Overview says so next to the pull review chamber.
 
-**Privacy:** the summary only reports your raid group (never nearby strangers), and only group members' deaths,
-damage taken and debuffs are broken out by name. It's uploaded with your sync token like everything else the
-companion sends, so the site can tell which guild it belongs to; nobody outside your guild can see it.
+**Privacy:** anyone with a review link can see the group's names, performance history and other pulls
+from that night. PUG mode keeps those pulls out of the guild feed, rankings and Discord. It does not
+control what other players upload or what an external logging client publishes.
+
+## Live logging
+
+Settings → **Live Logging** can launch your own installed [Forever Logs Uploader](https://foreverlogs.gg/live-log-uploader)
+and/or [Warcraft Logs desktop client](https://www.warcraftlogs.com/client/download) for real-time combat log
+streaming to those sites. This is entirely opt-in and separate from SideQuest's own pull review above:
+
+- **Choose…** opens a native file picker so you point Companion at the app you already installed; it never
+  downloads, installs, or updates either app itself, and there's no public upload API it calls instead.
+- **Launch** starts that exact path once, the same as double-clicking it — no arguments, no shell. You still
+  have to sign in and turn on live logging *inside* the app yourself; Companion only opens it.
+- **Launch with Companion** starts the chosen client each time Companion starts. It defaults off for
+  each client and resets when you choose a different executable. Set log visibility in the client.
+- **Get** opens the official download page if you don't have the app yet.
+- **Open Logs folder** opens a flavor's `Logs` folder directly, for uploading a saved combat log file by hand in
+  either app's own UI.
 
 ## Settings and logs
 

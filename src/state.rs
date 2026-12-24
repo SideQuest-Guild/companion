@@ -58,6 +58,19 @@ pub struct Settings {
     pub upload_pulls: bool,
     /// Show a desktop notification with the review link when a pull finishes uploading.
     pub notify_on_pull_upload: bool,
+    /// Opt-in: tag every pull started while this is on as a pickup run (`PullSummary.pug`) instead of an
+    /// ordinary guild pull. Off by default; the user turns it on before a PUG and back off for guild
+    /// content. See `--upload-log --pug` for the equivalent one-off CLI flag.
+    pub pug_pulls: bool,
+    /// The user's installed Forever Logs Uploader executable (or, on macOS, `.app` bundle), chosen once
+    /// via a native file picker in Settings. `None` until they choose one; the companion never downloads
+    /// or installs this itself, only launches the path the user picked, unmodified.
+    pub forever_logs_uploader_path: Option<PathBuf>,
+    /// The user's installed Warcraft Logs desktop client, same as [`Self::forever_logs_uploader_path`].
+    pub warcraft_logs_client_path: Option<PathBuf>,
+    /// Start each chosen client once per normal Companion launch, never during demo or replay.
+    pub start_forever_logs: bool,
+    pub start_warcraft_logs: bool,
 }
 
 impl Default for Settings {
@@ -84,6 +97,11 @@ impl Default for Settings {
             reduce_motion: false,
             upload_pulls: true,
             notify_on_pull_upload: false,
+            pug_pulls: false,
+            forever_logs_uploader_path: None,
+            warcraft_logs_client_path: None,
+            start_forever_logs: false,
+            start_warcraft_logs: false,
         }
     }
 }

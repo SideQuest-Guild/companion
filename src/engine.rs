@@ -61,6 +61,7 @@ pub fn preview(snapshot: Snapshot) -> EngineHandle {
 
 pub fn start(repaint: Repaint) -> anyhow::Result<EngineHandle> {
     let settings = config::load_settings();
+    crate::live_logging::launch_configured(&settings);
     let history = crate::history::load();
     let sync_state = config::load_state();
     let token = secrets::get_token().unwrap_or_else(|err| {

@@ -11,6 +11,7 @@ pub mod combatlog;
 pub mod config;
 pub mod engine;
 pub mod history;
+pub mod live_logging;
 pub mod notifications;
 pub mod paths;
 pub mod private_apps;

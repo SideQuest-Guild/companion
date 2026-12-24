@@ -3,6 +3,8 @@
 //! section 4). `crate::combatlog::watcher` polls `GET /api/pulls/{id}` until `review_status != "pending"`,
 //! builds a [`PullRecap`], and calls [`write`] for every installed flavor.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -36,6 +38,8 @@ pub struct PullRecap {
     /// `review.headline`, or `None` when there's no review or it didn't set one.
     pub headline: Option<String>,
     pub lines: Vec<RecapLine>,
+    /// Player GUID and last successful cast (Unix seconds) by spell ID.
+    pub last_casts: Vec<(String, BTreeMap<u64, i64>)>,
 }
 
 /// Writes (or refreshes) `flavor_dir`'s `PullRecap.lua`, creating the `SideQuest_Inbox` folder and its `.toc`
@@ -62,6 +66,18 @@ fn render(recap: &PullRecap) -> String {
             lua_escape(&line.text),
         ));
     }
+    let mut casts = String::new();
+    if !recap.last_casts.is_empty() {
+        casts.push_str("    last_casts = {\n");
+        for (guid, spells) in &recap.last_casts {
+            write!(casts, "        [\"{}\"] = {{", lua_escape(guid)).unwrap();
+            for (spell, at) in spells {
+                write!(casts, " [{spell}] = {at},").unwrap();
+            }
+            casts.push_str(" },\n");
+        }
+        casts.push_str("    },\n");
+    }
     let boss_hp_pct =
         recap.boss_hp_pct.map(|pct| pct.to_string()).unwrap_or_else(|| "nil".to_owned());
     let headline = recap
@@ -80,6 +96,7 @@ fn render(recap: &PullRecap) -> String {
          \x20   boss_hp_pct = {boss_hp_pct},\n\
          \x20   fight_s = {fight_s},\n\
          \x20   started_at = {started_at},\n\
+         {casts}\
          \x20   headline = {headline},\n\
          \x20   lines = {{\n\
          {lines}\
@@ -111,6 +128,7 @@ mod tests {
     fn sample() -> PullRecap {
         PullRecap {
             id: "qw9FRqX5WwZUg1".into(),
+            last_casts: vec![],
             url: "https://sidequest-guild.com/pulls/pull/?id=qw9FRqX5WwZUg1".into(),
             encounter: "Onyxia".into(),
             attempt: 5,

@@ -1,7 +1,10 @@
 //! Settings: edits are staged on `SettingsPage` and sent as one [`Command::SaveSettings`] on Save;
 //! Revert discards them back to the engine's last known [`Settings`].
 
+use std::path::PathBuf;
+
 use chrono::{DateTime, Utc};
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -26,7 +29,8 @@ use crate::state::{
 use crate::ui::format::{EVENT_KINDS, event_kind_label, until};
 use crate::ui::theme::{DISPLAY_FONT, palette};
 use crate::ui::widgets::{
-    CaretDir, Tone, caret, chamber_with, checkbox, danger_button, state_tag, tracked_caps,
+    CaretDir, Tone, caret, chamber_with, checkbox, danger_button, empty_state, state_tag,
+    tracked_caps,
 };
 
 pub struct SettingsPage {
@@ -138,6 +142,7 @@ impl SettingsPage {
             .p_4()
             .child(self.account_section(snapshot, cx))
             .child(self.wow_folders_section(snapshot, cx))
+            .child(self.live_logging_section(snapshot, cx))
             .when(signed_in, |d| d.child(self.sync_section(is_officer, cx)))
             .child(self.addon_updates_section(cx))
             .child(self.reminders_section(snapshot, cx))
@@ -386,6 +391,152 @@ impl SettingsPage {
         )
     }
 
+    fn live_logging_section(&mut self, snapshot: &Snapshot, cx: &mut Context<Self>) -> Div {
+        let logs_dirs: Vec<(String, PathBuf)> = snapshot
+            .installs
+            .iter()
+            .flat_map(|install| &install.flavors)
+            .map(|flavor| (flavor.dir_name.clone(), flavor.path.join("Logs")))
+            .collect();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_xs().text_color(palette::mist2()).child(
+                "Choose an installed client, then sign in and enable live logging there. \
+                         SideQuest’s PUG mode does not change what those services publish.",
+            ))
+            .child(self.live_logging_app_row(LiveLoggingApp::Forever, cx))
+            .child(self.live_logging_app_row(LiveLoggingApp::Warcraft, cx));
+        if logs_dirs.is_empty() {
+            body = body.child(empty_state("No WoW install detected yet to find a Logs folder in."));
+        } else {
+            let mut list = div().flex().flex_col().gap_2();
+            for (dir_name, logs_dir) in logs_dirs {
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(palette::ink())
+                                .child(format!("{dir_name} Logs folder")),
+                        )
+                        .child(
+                            Button::new(format!("open-logs-dir-{dir_name}"))
+                                .ghost()
+                                .label("Open Logs folder")
+                                .on_click(move |_, _, _| {
+                                    if let Err(err) = open::that(&logs_dir) {
+                                        tracing::warn!(
+                                            "could not open {}: {err}",
+                                            logs_dir.display()
+                                        );
+                                    }
+                                }),
+                        ),
+                );
+            }
+            body = body.child(list);
+        }
+        section("Live Logging", body)
+    }
+
+    fn live_logging_app_row(&mut self, app: LiveLoggingApp, cx: &mut Context<Self>) -> Div {
+        let path = app.path(&self.draft);
+        let path_label =
+            path.as_ref().map_or_else(|| "Not set".to_owned(), |p| p.display().to_string());
+        let prefix = app.id_prefix();
+        let configured = path.is_some();
+        let launch_path = path;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_sm().text_color(palette::ink()).child(app.title()))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new(format!("{prefix}-get")).ghost().label("Get").on_click(
+                                    move |_, _, _| {
+                                        let _ = open::that_detached(app.url());
+                                    },
+                                ),
+                            )
+                            .child(
+                                Button::new(format!("{prefix}-choose"))
+                                    .ghost()
+                                    .label("Choose\u{2026}")
+                                    .on_click(cx.listener(move |_this, _, _, cx| {
+                                        let task =
+                                            cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                                                files: true,
+                                                directories: cfg!(target_os = "macos"),
+                                                multiple: false,
+                                                prompt: Some(
+                                                    format!("Choose {}", app.title()).into(),
+                                                ),
+                                            });
+                                        cx.spawn(async move |this, cx| {
+                                            if let Ok(Ok(Some(mut paths))) = task.await
+                                                && let Some(chosen) = paths.pop()
+                                                && crate::live_logging::is_launchable(&chosen)
+                                            {
+                                                this.update(cx, |this, cx| {
+                                                    app.set_path(&mut this.draft, Some(chosen));
+                                                    this.mark_dirty(cx);
+                                                })
+                                                .ok();
+                                            }
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("{prefix}-launch"))
+                                    .ghost()
+                                    .label("Launch")
+                                    .disabled(launch_path.is_none())
+                                    .on_click(move |_, _, _| {
+                                        if let Some(path) = &launch_path
+                                            && let Err(err) = crate::live_logging::launch(path)
+                                        {
+                                            tracing::warn!("{err:#}");
+                                        }
+                                    }),
+                            ),
+                    ),
+            )
+            .child(div().text_xs().text_color(palette::mist2()).child(path_label))
+            .when(configured, |row| {
+                let checked = match app {
+                    LiveLoggingApp::Forever => self.draft.start_forever_logs,
+                    LiveLoggingApp::Warcraft => self.draft.start_warcraft_logs,
+                };
+                row.child(labeled_switch(
+                    format!("{prefix}-startup"),
+                    "Launch with Companion",
+                    checked,
+                    cx.listener(move |this, value, _, cx| {
+                        match app {
+                            LiveLoggingApp::Forever => this.draft.start_forever_logs = *value,
+                            LiveLoggingApp::Warcraft => this.draft.start_warcraft_logs = *value,
+                        }
+                        this.mark_dirty(cx);
+                    }),
+                ))
+            })
+    }
+
     fn sync_section(&mut self, is_officer: bool, cx: &mut Context<Self>) -> Div {
         section(
             "Sync",
@@ -446,6 +597,15 @@ impl SettingsPage {
                     self.draft.notify_on_pull_upload,
                     cx.listener(|this, v, _, cx| {
                         this.draft.notify_on_pull_upload = *v;
+                        this.mark_dirty(cx);
+                    }),
+                ))
+                .child(labeled_switch(
+                    "pug-mode",
+                    "PUG mode: tag pulls that close while this is on as pickup runs (unlisted review link, not posted to the guild)",
+                    self.draft.pug_pulls,
+                    cx.listener(|this, v, _, cx| {
+                        this.draft.pug_pulls = *v;
                         this.mark_dirty(cx);
                     }),
                 )),
@@ -746,6 +906,57 @@ impl SettingsPage {
 
 fn section(title: impl Into<SharedString>, body: impl IntoElement) -> Div {
     chamber_with(title, body)
+}
+
+/// The two third-party desktop apps Settings can launch for opt-in live logging; see
+/// [`SettingsPage::live_logging_app_row`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveLoggingApp {
+    Forever,
+    Warcraft,
+}
+
+impl LiveLoggingApp {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Forever => "Forever Logs Uploader",
+            Self::Warcraft => "Warcraft Logs Client",
+        }
+    }
+
+    fn url(self) -> &'static str {
+        match self {
+            Self::Forever => crate::live_logging::FOREVER_LOGS_UPLOADER_URL,
+            Self::Warcraft => crate::live_logging::WARCRAFT_LOGS_CLIENT_URL,
+        }
+    }
+
+    fn id_prefix(self) -> &'static str {
+        match self {
+            Self::Forever => "forever-logs",
+            Self::Warcraft => "warcraft-logs",
+        }
+    }
+
+    fn path(self, settings: &Settings) -> Option<PathBuf> {
+        match self {
+            Self::Forever => settings.forever_logs_uploader_path.clone(),
+            Self::Warcraft => settings.warcraft_logs_client_path.clone(),
+        }
+    }
+
+    fn set_path(self, settings: &mut Settings, path: Option<PathBuf>) {
+        match self {
+            Self::Forever => {
+                settings.start_forever_logs = false;
+                settings.forever_logs_uploader_path = path;
+            }
+            Self::Warcraft => {
+                settings.start_warcraft_logs = false;
+                settings.warcraft_logs_client_path = path;
+            }
+        }
+    }
 }
 
 fn labeled_switch(

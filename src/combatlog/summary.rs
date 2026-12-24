@@ -52,6 +52,7 @@ struct UnitAccum {
     last_hp_pct: Option<f64>,
     damage_done: i64,
     damage_taken_total: i64,
+    mitigation: types::Mitigation,
     healing_done: i64,
     overhealing: i64,
 }
@@ -148,6 +149,10 @@ pub struct PullBuilder {
     player_casts: Vec<PlayerCast>,
     player_casts_truncated: bool,
 
+    /// Pickup-run scope, captured once at `ENCOUNTER_START` by [`Self::set_pug`] and carried unchanged into
+    /// `finish`'s `PullSummary.pug`. `false` (the default) means an ordinary guild pull.
+    pug: bool,
+
     events_parsed: u64,
 }
 
@@ -202,8 +207,15 @@ impl PullBuilder {
             damage_hits_heap: BinaryHeap::new(),
             player_casts: Vec::new(),
             player_casts_truncated: false,
+            pug: false,
             events_parsed: 0,
         }
+    }
+
+    /// Marks this pull as an opt-in pickup-run upload. Call once, right after [`Self::new`], before any
+    /// event is fed: scope is fixed for the lifetime of the open encounter, per the pull-review contract.
+    pub fn set_pug(&mut self, pug: bool) {
+        self.pug = pug;
     }
 
     pub fn set_build(&mut self, build: Option<String>) {
@@ -339,8 +351,8 @@ impl PullBuilder {
                     self.units[idx].owner_guid.get_or_insert_with(|| src.clone());
                 }
             }
-            EventKind::Damage { base, spell, adv, amount, overkill, raw } => {
-                self.on_damage(base, spell, adv.as_ref(), *amount, *overkill, raw, t_ms)
+            EventKind::Damage { base, spell, adv, amount, overkill, mitigation, raw } => {
+                self.on_damage(base, spell, adv.as_ref(), *amount, *overkill, *mitigation, raw, t_ms)
             }
             EventKind::Heal { base, adv, amount, overhealing, .. } => {
                 self.on_heal(base, adv.as_ref(), *amount, *overhealing, t_ms)
@@ -443,6 +455,7 @@ impl PullBuilder {
         adv: Option<&Advanced>,
         amount: i64,
         overkill: i64,
+        mitigation: types::Mitigation,
         raw: &str,
         t_ms: i64,
     ) {
@@ -489,6 +502,11 @@ impl PullBuilder {
         }
         if let Some(dst) = dst_idx {
             self.units[dst].damage_taken_total += amount;
+            let total = &mut self.units[dst].mitigation;
+            total.blocked += mitigation.blocked;
+            total.resisted += mitigation.resisted;
+            total.absorbed += mitigation.absorbed;
+            total.melee_hits += mitigation.melee_hits;
             if amount > 0 {
                 self.last_hit_on.insert(
                     dst,
@@ -979,6 +997,7 @@ impl PullBuilder {
                 healing_done: self.units[i].healing_done,
                 overhealing: self.units[i].overhealing,
                 damage_taken: self.units[i].damage_taken_total,
+                mitigation: (kinds[i] == UnitKind::Player).then_some(self.units[i].mitigation),
             })
             .collect();
 
@@ -1037,6 +1056,7 @@ impl PullBuilder {
             totals,
             boss_hp,
             events_parsed: self.events_parsed,
+            pug: self.pug.then_some(true),
         }
     }
 
@@ -1210,6 +1230,7 @@ mod damage_hits_tests {
                 adv: None,
                 amount,
                 overkill: -1,
+                mitigation: types::Mitigation::default(),
                 raw: "SPELL_DAMAGE",
             },
         }
@@ -1218,6 +1239,28 @@ mod damage_hits_tests {
     /// Incoming hit on group player `Player-1` from `src_guid` (`None` for an unknown source).
     fn hit(src_guid: Option<&str>, spell_id: u64, amount: i64, t_ms: i64) -> Event {
         hit_on("Player-1", "Victim", PLAYER_FLAGS, src_guid, spell_id, amount, t_ms)
+    }
+
+    #[test]
+    fn paired_swings_credit_mitigation_to_the_victim_once() {
+        let mut b = builder();
+        let line = r#"1/1/2026 20:00:01.0000  SWING_DAMAGE,Creature-0-7102-33-86563-3859-0001FB7D8B,"Wolf",0x10a48,0x80000000,Player-1,"Victim",0x512,0x80000000,Creature-0-7102-33-86563-3859-0001FB7D8B,0000000000000000,2538,2538,101,0,1002,0,0,0,1,0,0,0,-131.62,2179.69,0,2.8049,24,36,72,-1,1,3,11,17,nil,nil,nil"#;
+        for raw in ["SWING_DAMAGE", "SWING_DAMAGE_LANDED"] {
+            let crate::combatlog::parser::LineResult::Event(e) =
+                crate::combatlog::parser::parse_line(&line.replace("SWING_DAMAGE", raw))
+            else {
+                panic!("invalid swing")
+            };
+            b.on_event(&e);
+        }
+        let summary = finish(b);
+        let row = &summary.totals[0];
+        assert_eq!(summary.units[row.unit].guid, "Player-1");
+        assert_eq!(row.damage_taken, 36);
+        assert_eq!(
+            row.mitigation,
+            Some(types::Mitigation { resisted: 3, blocked: 11, absorbed: 17, melee_hits: 1 })
+        );
     }
 
     #[test]

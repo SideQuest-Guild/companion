@@ -8,6 +8,7 @@
 
 pub mod parser;
 pub mod queue;
+pub mod replay;
 pub mod segmenter;
 pub mod summary;
 pub mod tailer;

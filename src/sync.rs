@@ -259,6 +259,7 @@ impl Engine {
             wow_roots: settings.wow_roots.clone(),
             auto_detect: settings.auto_detect,
             notify_on_pull_upload: settings.notify_on_pull_upload,
+            pug: settings.pug_pulls,
         })
         .0;
         Self {
@@ -1783,6 +1784,7 @@ impl Engine {
             wow_roots: self.settings.wow_roots.clone(),
             auto_detect: self.settings.auto_detect,
             notify_on_pull_upload: self.settings.notify_on_pull_upload,
+            pug: self.settings.pug_pulls,
         };
         self.combatlog_config_tx.send_if_modified(|current| {
             if *current == cfg {
