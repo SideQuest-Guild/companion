@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.16.0 (2026-12-24)
+
+### New
+
+- Raid reports graph damage, healing and damage taken over the whole fight, from exact totals. Pulls recorded with older versions only show an estimate.
+
 ## v0.15.0 (2026-12-24)
 
 ### New
