@@ -78,6 +78,11 @@ Every member gets:
 - **SideQuest Express:** under **Addon**, choose **Install Express** beside your Forever folder. This installs
   the Alliance 1–60 guide and the Pace XP timer. If Polestar is missing, Companion downloads it from the
   official release. Restart WoW, type `/polestar guides`, and choose **Community guides → SideQuest Express**.
+- **Hitchhiker's summons:** if you have the [Hitchhiker](https://github.com/SideQuest-Guild/hitchhiker) addon, the
+  companion fetches the public list of Warlocks who sell summons through Wuber for the servers you play on, every 15
+  minutes, and keeps it in a small addon folder, `SideQuest_Drivers`. Hitchhiker reads it at login and `/reload` and
+  asks them itself, so it finds them on every layer. Nothing about you or your characters is sent. Without Hitchhiker,
+  the companion skips this.
 - **Event reminders:** a notification before guild events you're signed up for (or every event, your choice), for
   the kinds you pick (raids, dungeons, world bosses, socials and more), from your own calendar on the site.
 - **App updates:** the companion checks its own releases every hour and, unless you switch off **Install app updates

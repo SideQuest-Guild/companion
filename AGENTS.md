@@ -66,6 +66,9 @@ them needs to agree before it lands.
   import older than the `generated_at` already in `Inbox.lua`. It's written whether or not WoW is running -- WoW
   only reads addon files at login and `/reload`, never writes them, so there's nothing to defer. Changing its
   format needs a matching change on the addon side.
+- `SideQuest_Drivers` (`src/wow/drivers_file.rs`) is the same kind of contract, with Hitchhiker: the global
+  `SideQuestDrivers = { v, made, servers = { [server number] = { A = { ["Name Surname"] = last seen }, H = ... } } }`.
+  The servers come from `HitchhikerDB.servers`. It only downloads Wuber's public lists; never send names there.
 - The website deploys independently: tolerate `401`/`403`/`404` from routes it hasn't shipped yet or doesn't permit
   this account on (e.g. the game-import endpoint on an older site, or for a non-officer) instead of treating them
   as fatal errors -- never assume the site has already deployed.

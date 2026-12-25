@@ -121,7 +121,10 @@ pub async fn run(
                 }
             }
             _ = app_update_interval.tick() => { if engine.settings.check_app_updates { engine.check_app_update().await; } }
-            _ = events_interval.tick() => { engine.refresh_events().await; }
+            _ = events_interval.tick() => {
+                engine.refresh_events().await;
+                engine.refresh_drivers().await;
+            }
             _ = reminder_interval.tick() => { engine.reminder_tick().await; }
             _ = guild_data_interval.tick() => {
                 engine.poll_guild_data().await;
@@ -1441,6 +1444,17 @@ impl Engine {
             Err(err) => self.events.error = Some(err.to_string()),
         }
         self.publish();
+    }
+
+    /// Keeps the list of Warlocks the Hitchhiker addon can ask current, wherever Hitchhiker is installed. Needs no
+    /// account, and a failure is only logged: the lists already there stay useful.
+    async fn refresh_drivers(&self) {
+        for flavor in self.installs.iter().flat_map(|install| &install.flavors) {
+            let lists = wow::drivers_file::LISTS_URL;
+            if let Err(err) = wow::drivers_file::refresh(&self.client, lists, &flavor.path).await {
+                tracing::warn!("could not refresh Hitchhiker's driver lists: {err:#}");
+            }
+        }
     }
 
     async fn reminder_tick(&mut self) {

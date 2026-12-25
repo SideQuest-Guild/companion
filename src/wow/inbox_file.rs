@@ -16,7 +16,7 @@ const LUA_FILE_NAME: &str = "Inbox.lua";
 /// Listed in the `.toc` right after [`LUA_FILE_NAME`]; written by `crate::wow::pull_recap`, which shares
 /// [`ensure_addon_dir_and_toc`] with this module so either writer can create the folder first.
 pub(crate) const PULL_RECAP_LUA_FILE_NAME: &str = "PullRecap.lua";
-/// Used when the `SideQuest` addon's `.toc` is missing or has no readable `## Interface:` line.
+/// Used when the addon's `.toc` is missing or has no readable `## Interface:` line.
 const FALLBACK_INTERFACE: &str = "16001";
 
 /// What's currently written in a flavor's `Inbox.lua`, read back from the file this module writes (not
@@ -41,7 +41,7 @@ pub(crate) fn addon_dir(flavor_dir: &Path) -> std::path::PathBuf {
 pub(crate) fn ensure_addon_dir_and_toc(flavor_dir: &Path) -> Result<std::path::PathBuf> {
     let dir = addon_dir(flavor_dir);
     let toc_path = dir.join(TOC_FILE_NAME);
-    let toc = render_toc(&interface_line(flavor_dir));
+    let toc = render_toc(&interface_line(flavor_dir, "SideQuest"));
     let toc_differs =
         std::fs::read(&toc_path).ok().is_none_or(|existing| existing != toc.as_bytes());
     if toc_differs {
@@ -82,11 +82,11 @@ pub fn write(
     atomic_write(&dir.join(LUA_FILE_NAME), lua.as_bytes()).context("writing Inbox.lua")
 }
 
-/// The flavor's `SideQuest` addon's `## Interface:` value, or [`FALLBACK_INTERFACE`] if its `.toc` is missing,
+/// The flavor's `addon`'s `## Interface:` value, or [`FALLBACK_INTERFACE`] if its `.toc` is missing,
 /// unreadable, or has no such line.
-fn interface_line(flavor_dir: &Path) -> String {
+pub(crate) fn interface_line(flavor_dir: &Path, addon: &str) -> String {
     let toc_path =
-        flavor_dir.join("Interface").join("AddOns").join("SideQuest").join("SideQuest.toc");
+        flavor_dir.join("Interface").join("AddOns").join(addon).join(format!("{addon}.toc"));
     std::fs::read_to_string(&toc_path)
         .ok()
         .and_then(|text| {
