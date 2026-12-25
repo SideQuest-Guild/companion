@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.16.1 (2026-12-24)
+
+### Fixed
+
+- Bandalar's health is followed in pull reviews. Four druids with more health watch his fight, and Companion took one of them for the boss, so his health stayed at 100%.
+- A wipe no longer uploads as "100% health left" when a stronger enemy was standing nearby without fighting.
+
 ## v0.16.0 (2026-12-24)
 
 ### New
