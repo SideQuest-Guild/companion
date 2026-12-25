@@ -19,9 +19,9 @@ use crate::state::{
     Account, AccountState, AddonInstall, AddonPackage, CombatLogStatus, Command, ConnectionState,
     Drive, DriveLeader, DriveRecruitRow, EventsState, GuildData, HistoryEntry, HistoryKind,
     InstalledAddon, LoginState, Member, NewsItem, Notice, NoticeLevel, Outcome, PrivateApp,
-    PrivateAppAsset, PrivateAppDownload, PrivateAppRelease, PullUpload, ReminderScope,
-    RosterCharacter, RosterMember, Settings, SiteEvent, Snapshot, Standings, StandingsRow,
-    SyncPhase, SyncStatus, TokenState, WowInstall,
+    PrivateAppAsset, PrivateAppDownload, PrivateAppRelease, PrivateAppsStatus, PullUpload,
+    ReminderScope, RosterCharacter, RosterMember, Settings, SiteEvent, Snapshot, Standings,
+    StandingsRow, SyncPhase, SyncStatus, TokenState, WowInstall,
 };
 use crate::ui::format::ago;
 use crate::{
@@ -222,6 +222,7 @@ struct Engine {
     events: EventsState,
     guild: GuildData,
     private_apps: Vec<PrivateApp>,
+    private_apps_status: PrivateAppsStatus,
     reminder_scheduler: reminders::ReminderScheduler,
 
     backoff: HashMap<PathBuf, BackoffEntry>,
@@ -294,6 +295,7 @@ impl Engine {
             events: EventsState::default(),
             guild: GuildData::default(),
             private_apps: Vec::new(),
+            private_apps_status: PrivateAppsStatus::default(),
             reminder_scheduler: reminders::ReminderScheduler::default(),
             backoff: HashMap::new(),
             watcher: None,
@@ -329,6 +331,7 @@ impl Engine {
             self.account = AccountState::SignedOut;
             self.set_phase(SyncPhase::NeedsSetup("Sign in to start syncing.".to_owned()));
         }
+        self.refresh_private_apps().await;
         self.rescan_and_sync(false).await;
         if self.settings.check_addon_updates {
             self.check_addon_release().await;
@@ -339,7 +342,6 @@ impl Engine {
         self.stage_all_flavors().await;
         self.refresh_events().await;
         self.poll_guild_data().await;
-        self.refresh_private_apps().await;
     }
 
     // --- Commands ----------------------------------------------------------------------------------------------
@@ -430,6 +432,7 @@ impl Engine {
             self.publish();
             return;
         }
+        self.clear_guild_data();
         self.token = Some(token);
         self.publish_combatlog_config();
         self.backoff.clear();
@@ -549,6 +552,7 @@ impl Engine {
         self.events = EventsState::default();
         self.guild = GuildData::default();
         self.private_apps.clear();
+        self.private_apps_status = PrivateAppsStatus::default();
         self.site_calendar_url = None;
     }
 
@@ -1606,20 +1610,21 @@ impl Engine {
     // --- Private apps ---------------------------------------------------------------------------------------
 
     /// Refreshes the private apps (generic member downloads) the signed-in member can access: the list, then
-    /// each one's latest release and this platform's asset. Runs at the same points as
-    /// [`Self::poll_guild_data`] instead of its own timer. An older or non-member site, or the feature
-    /// switched off site-side, means an empty list, not an error.
+    /// each one's latest release and this platform's asset. Only a successful response grants access.
     async fn refresh_private_apps(&mut self) {
         if !self.is_signed_in() {
             return;
         }
         let Some(token) = self.token.clone() else { return };
         let site = self.settings.site_url.clone();
+        self.private_apps_status = PrivateAppsStatus::Checking;
+        self.publish();
         let listed = match api::private_apps(&self.client, &site, &token).await {
             Ok(apps) => apps,
             Err(err) => {
-                tracing::debug!("private apps not available: {err:#}");
-                self.private_apps = Vec::new();
+                tracing::warn!("could not check member apps: {err}");
+                self.private_apps.clear();
+                self.private_apps_status = PrivateAppsStatus::Failed(err.to_string());
                 self.publish();
                 return;
             }
@@ -1665,7 +1670,11 @@ impl Engine {
                 download,
             });
         }
+        if apps.len() != self.private_apps.len() {
+            tracing::info!(count = apps.len(), "member apps available");
+        }
         self.private_apps = apps;
+        self.private_apps_status = PrivateAppsStatus::Ready;
         for flavor in self.installs.iter_mut().flat_map(|install| &mut install.flavors) {
             wow::discovery::scan_extras(flavor, &self.private_apps);
         }
@@ -1856,6 +1865,7 @@ impl Engine {
             combat_log: self.combat_log.clone(),
             pulls: self.pulls.clone(),
             private_apps: self.private_apps.clone(),
+            private_apps_status: self.private_apps_status.clone(),
         };
         match self.state.write() {
             Ok(mut guard) => *guard = snapshot,
@@ -2784,6 +2794,63 @@ mod tests {
             snapshot.installs.iter().flat_map(|i| &i.flavors).find(|f| f.path == target).unwrap();
         assert_eq!(flavor.extra_versions["example"], "0.2.0");
         assert!(snapshot.installing.is_none());
+    }
+
+    #[tokio::test]
+    async fn private_apps_retry_recovers_for_a_member_and_drops_revoked_access() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let mut engine = test_engine(server.uri(), Vec::new());
+        let AccountState::SignedIn(member) = &mut engine.account else { unreachable!() };
+        member.is_officer = false;
+        let catalog = || {
+            Mock::given(method("GET"))
+                .and(path("/api/private-apps"))
+                .and(header("Authorization", "Bearer sqs_test"))
+        };
+        let state = engine.state.clone();
+        let outage =
+            catalog().respond_with(ResponseTemplate::new(503)).mount_as_scoped(&server).await;
+        engine.refresh_private_apps().await;
+        assert!(matches!(
+            &state.read().unwrap().private_apps_status,
+            PrivateAppsStatus::Failed(message) if message.contains("503")
+        ));
+        drop(outage);
+
+        let grant = catalog()
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"slug": "example", "name": "Example", "summary": "Member tool"}
+            ])))
+            .mount_as_scoped(&server)
+            .await;
+        engine.handle_command(Command::RefreshPrivateApps).await;
+        {
+            let view = state.read().unwrap();
+            assert_eq!(view.private_apps_status, PrivateAppsStatus::Ready);
+            assert_eq!(view.private_apps[0].name, "Example");
+            // A missing release must not hide the authorized app.
+            assert!(matches!(view.private_apps[0].release, PrivateAppRelease::Failed(_)));
+        }
+        drop(grant);
+
+        let denied =
+            catalog().respond_with(ResponseTemplate::new(403)).mount_as_scoped(&server).await;
+        engine.refresh_private_apps().await;
+        assert!(state.read().unwrap().private_apps.is_empty());
+        assert!(matches!(state.read().unwrap().private_apps_status, PrivateAppsStatus::Failed(_)));
+        drop(denied);
+
+        catalog()
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        engine.handle_command(Command::RefreshPrivateApps).await;
+        let view = state.read().unwrap();
+        assert_eq!(view.private_apps_status, PrivateAppsStatus::Ready);
+        assert!(view.private_apps.is_empty());
     }
 
     #[tokio::test]

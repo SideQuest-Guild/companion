@@ -173,10 +173,9 @@ pub struct Snapshot {
     pub combat_log: CombatLogStatus,
     /// Pulls this companion uploaded for review this run, newest first, capped to [`MAX_RECENT_PULLS`].
     pub pulls: Vec<PullUpload>,
-    /// Members-only app downloads this signed-in member can access (the website's generic "private apps"
-    /// feature; nothing here names a specific product). Empty means none, not an error -- an older site or
-    /// the feature switched off both look the same.
+    /// Only apps authorized by the site for this member. An empty result is distinct from a failed check.
     pub private_apps: Vec<PrivateApp>,
+    pub private_apps_status: PrivateAppsStatus,
 }
 
 /// Whether the companion found an active Forever combat log, and whether Advanced Combat Logging is on
@@ -588,6 +587,14 @@ pub enum NoticeLevel {
     Success,
     Warning,
     Error,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PrivateAppsStatus {
+    #[default]
+    Checking,
+    Ready,
+    Failed(String),
 }
 
 /// One private app the signed-in member can access, from `GET /api/private-apps`, with its latest release

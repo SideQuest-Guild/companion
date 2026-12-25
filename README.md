@@ -88,8 +88,9 @@ Every member gets:
 - **App updates:** the companion checks its own releases every hour and, unless you switch off **Install app updates
   automatically** in Settings, installs a new version on its own after checking it the same way, then restarts into
   it. With the switch off it tells you a new version is out and installs it in a click.
-- **Apps:** if an officer has given you access to a members-only app, an **Apps** tab appears with its name,
-  summary and latest version. If it includes a WoW addon, **Install addon** installs it directly into the
+- **Apps:** check which downloads your Discord roles unlock. Choose **Refresh** after a role change, or
+  **Retry** if the site couldn't load the list. Apps with a WoW addon also appear under **Addon** beside
+  SideQuest Express. **Install addon** installs it directly into the
   `Interface/AddOns` folder shown. Restart WoW to pick it up. **Download desktop app** saves the separate
   application built for your computer to your Downloads folder
   (checked against the site's own checksum first) and opens it for you -- a Windows installer launches right

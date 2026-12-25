@@ -2,6 +2,7 @@
 //! signed-in member's own access lists -- name, summary, latest version, and a Download button for this
 //! platform's release asset once it's verified.
 
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -10,23 +11,74 @@ use gpui_kit::{Div, IntoElement, ParentElement as _, Styled as _, div};
 
 use crate::engine::EngineHandle;
 use crate::state::{
-    AddonPackage, Command, PrivateApp, PrivateAppDownload, PrivateAppRelease, Snapshot,
+    AddonPackage, Command, PrivateApp, PrivateAppDownload, PrivateAppRelease, PrivateAppsStatus,
+    Snapshot,
 };
 use crate::ui::addon_widgets;
 use crate::ui::theme::palette;
-use crate::ui::widgets::{chamber_with, empty_state};
+use crate::ui::widgets::chamber_with;
 
 pub fn render(snapshot: &Snapshot, engine: &EngineHandle) -> impl IntoElement {
-    let mut page = div().flex().flex_col().gap_4().p_4();
-    if snapshot.private_apps.is_empty() {
-        page =
-            page.child(chamber_with("Apps", empty_state("No private apps available to you yet.")));
-    } else {
-        for app in &snapshot.private_apps {
-            page = page.child(app_chamber(app, snapshot, engine));
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .p_4()
+        .child(catalog_status(snapshot, engine))
+        .children(snapshot.private_apps.iter().map(|app| app_chamber(app, snapshot, engine)))
+}
+
+fn catalog_status(snapshot: &Snapshot, engine: &EngineHandle) -> Div {
+    let (message, action, color) = match &snapshot.private_apps_status {
+        PrivateAppsStatus::Checking => {
+            ("Checking for member apps…".to_owned(), "Checking…", palette::mist2())
         }
-    }
-    page
+        PrivateAppsStatus::Failed(err) => {
+            (format!("Couldn’t load member apps. {err}"), "Retry", palette::warm_error())
+        }
+        PrivateAppsStatus::Ready if snapshot.private_apps.is_empty() => (
+            "No apps are shared with your current Discord roles.".to_owned(),
+            "Refresh",
+            palette::mist2(),
+        ),
+        PrivateAppsStatus::Ready => {
+            ("Apps shared with your Discord roles".to_owned(), "Refresh", palette::mist2())
+        }
+    };
+    let engine = engine.clone();
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .bg(palette::night2())
+        .px_3()
+        .py_2()
+        .child(div().flex_1().text_sm().text_color(color).child(message))
+        .child(
+            Button::new("refresh-member-apps")
+                .ghost()
+                .small()
+                .disabled(matches!(snapshot.private_apps_status, PrivateAppsStatus::Checking))
+                .label(action)
+                .on_click(move |_, _, _| engine.send(Command::RefreshPrivateApps)),
+        )
+}
+
+/// Keep the installer and desktop download together for apps that also ship a WoW addon.
+pub(super) fn addon_chambers<'a>(
+    snapshot: &'a Snapshot,
+    engine: &'a EngineHandle,
+) -> impl Iterator<Item = Div> + 'a {
+    let failure = matches!(snapshot.private_apps_status, PrivateAppsStatus::Failed(_))
+        || snapshot.private_apps.iter().any(|a| matches!(a.release, PrivateAppRelease::Failed(_)));
+    failure.then(|| catalog_status(snapshot, engine)).into_iter().chain(
+        snapshot.private_apps.iter().filter_map(|app| match app.release {
+            PrivateAppRelease::Known { addon: Some(_), .. } | PrivateAppRelease::Failed(_) => {
+                Some(app_chamber(app, snapshot, engine))
+            }
+            _ => None,
+        }),
+    )
 }
 
 fn app_chamber(app: &PrivateApp, snapshot: &Snapshot, engine: &EngineHandle) -> Div {

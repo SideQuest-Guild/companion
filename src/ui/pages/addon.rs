@@ -26,6 +26,7 @@ pub fn render(snapshot: &Snapshot, engine: &EngineHandle) -> impl IntoElement {
             .child(addon_widgets::game_installs(snapshot, engine, AddonPackage::Express))
             .child(div().text_xs().text_color(palette::mist2())
                 .child("Restart WoW, then type /polestar guides and choose SideQuest Express under Community guides."))))
+        .children(super::apps::addon_chambers(snapshot, engine))
         .child(release_chamber(snapshot, engine))
         .child(flavors_chamber(snapshot, engine))
 }

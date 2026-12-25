@@ -322,6 +322,7 @@ pub fn snapshot() -> Snapshot {
             },
         ],
         private_apps,
+        private_apps_status: PrivateAppsStatus::Ready,
     }
 }
 

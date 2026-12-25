@@ -237,6 +237,7 @@ impl AppRoot {
             .detach();
         }
         self.page = page;
+        self.scroll_handle.set_offset(Default::default());
         self.history_expanded = None;
         cx.notify();
     }
@@ -420,19 +421,21 @@ impl AppRoot {
     }
 
     /// The crest + wordmark, left of the merged chrome row's content.
-    fn nav_brand(&self) -> Div {
+    fn nav_brand(&self, compact: bool) -> Div {
         div()
             .flex()
             .items_center()
             .gap_2()
             .child(img("plates/nav-crest.png").w(px(17.)).h(px(24.)))
-            .child(
-                div()
-                    .font_family(DISPLAY_FONT)
-                    .text_size(px(13.))
-                    .text_color(palette::ink())
-                    .child(tracked_caps("SideQuest Companion")),
-            )
+            .when(!compact, |d| {
+                d.child(
+                    div()
+                        .font_family(DISPLAY_FONT)
+                        .text_size(px(13.))
+                        .text_color(palette::ink())
+                        .child(tracked_caps("SideQuest Companion")),
+                )
+            })
             .when(self.demo, |d| {
                 d.child(
                     div().ml_2().text_xs().italic().text_color(palette::gold()).child("Demo data"),
@@ -441,16 +444,12 @@ impl AppRoot {
     }
 
     /// The room links, right of the merged chrome row's content.
-    fn nav_links(&mut self, cx: &mut Context<Self>) -> Div {
+    fn nav_links(&mut self, compact: bool, cx: &mut Context<Self>) -> Div {
         let is_officer =
             matches!(&self.snapshot.account, AccountState::SignedIn(m) if m.is_officer);
-        let has_private_apps = !self.snapshot.private_apps.is_empty();
-        div().flex().items_center().gap_5().children(
-            PAGES
-                .iter()
-                .filter(|(page, _)| is_officer || *page != Page::History)
-                .filter(|(page, _)| has_private_apps || *page != Page::Apps)
-                .map(|(page, label)| {
+        div().flex().items_center().gap(px(if compact { 10. } else { 20. })).children(
+            PAGES.iter().filter(|(page, _)| is_officer || *page != Page::History).map(
+                |(page, label)| {
                     let active = *page == self.page;
                     let page = *page;
                     div()
@@ -470,7 +469,8 @@ impl AppRoot {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.go_to(page, window, cx);
                         }))
-                }),
+                },
+            ),
         )
     }
 
@@ -881,7 +881,8 @@ impl Render for AppRoot {
 
         let scroll_handle = self.scroll_handle.clone();
         let backdrop = self.backdrop_painting(window);
-        let nav = (self.nav_brand(), self.nav_links(cx));
+        let compact = window.viewport_size().width < px(940.);
+        let nav = (self.nav_brand(compact), self.nav_links(compact, cx));
         let chrome = self.chrome_row(Some(nav), window, cx);
         let title_block = self.compact_room_title();
 
