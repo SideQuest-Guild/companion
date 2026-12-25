@@ -1114,10 +1114,12 @@ impl PullBuilder {
     }
 
     fn classify_units(&self) -> Vec<UnitKind> {
+        // Onlookers don't count: four druids with more health than Bandalar watch his whole fight.
+        let fought = |u: &UnitAccum| u.damage_done > 0 || u.damage_taken_total > 0;
         let max_hostile_hp = self
             .units
             .iter()
-            .filter(|u| types::is_hostile(u.flags))
+            .filter(|u| types::is_hostile(u.flags) && fought(u))
             .map(|u| u.max_hp)
             .max()
             .unwrap_or(0);
@@ -1138,7 +1140,7 @@ impl PullBuilder {
                         UnitKind::Player
                     }
                 } else if types::is_hostile(u.flags) {
-                    if u.max_hp == max_hostile_hp && max_hostile_hp > 0
+                    if u.max_hp == max_hostile_hp && max_hostile_hp > 0 && fought(u)
                         || u.name == self.encounter_name
                     {
                         UnitKind::Boss
