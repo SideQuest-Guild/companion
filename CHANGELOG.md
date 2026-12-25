@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.17.0 (2026-12-24)
+
+### New
+
+- With the Hitchhiker addon, Companion keeps a list of Warlocks who sell summons on your realm, so the next Hitchhiker version can find them on every layer. Nothing about you or your characters is sent.
+- The Apps tab is always there and shows which downloads your Discord roles unlock. Choose Refresh after a role change, or Retry if the site couldn't load the list.
+- Apps that come with a WoW addon also show on the Addon tab.
+
 ## v0.16.1 (2026-12-24)
 
 ### Fixed
