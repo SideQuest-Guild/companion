@@ -295,6 +295,9 @@ pub enum UnitKind {
 pub struct Unit {
     pub guid: String,
     pub name: String,
+    /// Player units only. The site needs it to link the player's character page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surname: Option<String>,
     pub kind: UnitKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spec_id: Option<u32>,

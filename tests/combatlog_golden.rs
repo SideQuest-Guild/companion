@@ -130,6 +130,7 @@ fn acl_on_dungeon_boss_yields_one_pull_for_fenrus_the_devourer() {
 
     // The heal's advanced block names its recipient, not the totem or its owner.
     let shaman = pull.units.iter().position(|u| u.name == "Player4").unwrap();
+    assert_eq!(pull.units[shaman].surname.as_deref(), Some("Realm"), "the log's second name part");
     let (totem, unit) =
         pull.units.iter().enumerate().find(|(_, u)| u.name == "Healing Stream Totem").unwrap();
     assert_eq!(unit.kind, sidequest_companion::combatlog::types::UnitKind::Pet);

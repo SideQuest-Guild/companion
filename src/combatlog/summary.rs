@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 
-use super::parser::{npc_id_from_guid, player_short_name};
+use super::parser::{npc_id_from_guid, player_short_name, player_surname};
 use super::types::{
     self, Advanced, Base, DamageHit, DamageHits, DamageTaken, Death, DebuffUptime, DebuffWindow,
     Dispel, Encounter, EnemyCast, Event, EventKind, GearRow, Interrupt, KillingBlow, Logger,
@@ -1187,6 +1187,7 @@ impl PullBuilder {
         Unit {
             guid: u.guid.clone(),
             name,
+            surname: if kind == UnitKind::Player { player_surname(&u.name) } else { None },
             kind,
             spec_id: if kind == UnitKind::Player { u.spec } else { None },
             ilvl: if kind == UnitKind::Player { u.ilvl.map(round1) } else { None },

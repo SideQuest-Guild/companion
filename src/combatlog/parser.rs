@@ -149,10 +149,19 @@ pub fn npc_id_from_guid(guid: &str) -> Option<u64> {
     guid.split('-').nth(5)?.parse::<u64>().ok()
 }
 
-/// The character name out of a player's `"Name-Realm-Normal-EU"`-style display name: never assume a fixed
+/// The first name out of a player's `"Name-Surname-Normal-US"`-style display name: never assume a fixed
 /// part count, just take the first `-`-delimited part.
 pub fn player_short_name(name: &str) -> String {
     name.split('-').next().unwrap_or(name).to_owned()
+}
+
+/// The surname out of a Forever player's `"Name-Surname-Ruleset-Region"` display name. Any other shape has a
+/// realm there or nothing at all, so it gives `None`.
+pub fn player_surname(name: &str) -> Option<String> {
+    match name.split('-').collect::<Vec<_>>()[..] {
+        [_, surname, _, _] if !surname.is_empty() => Some(surname.to_owned()),
+        _ => None,
+    }
 }
 
 fn parse_header(ts: NaiveDateTime, tokens: &[String]) -> LineResult {
@@ -849,9 +858,13 @@ mod tests {
     }
 
     #[test]
-    fn player_short_name_strips_realm() {
-        assert_eq!(player_short_name("Coffee-Realm-Normal-EU"), "Coffee");
+    fn player_names_split_into_name_and_surname() {
+        assert_eq!(player_short_name("Legs-Behindhead-Normal-US"), "Legs");
+        assert_eq!(player_surname("Legs-Behindhead-Normal-US").as_deref(), Some("Behindhead"));
         assert_eq!(player_short_name("Coffee"), "Coffee");
+        assert_eq!(player_surname("Coffee"), None);
+        assert_eq!(player_surname("Coffee-Dreamscythe-US"), None, "a realm isn't a surname");
+        assert_eq!(player_surname("Coffee--Normal-US"), None);
     }
 
     #[test]
