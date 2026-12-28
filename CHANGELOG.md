@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.17.1 (2026-12-27)
+
+### Fixed
+
+- Every player in a pull review links to their character page. Companion used to send only first names, so the site could link only players it already knew.
+
 ## v0.17.0 (2026-12-24)
 
 ### New
