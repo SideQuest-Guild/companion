@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.17.2 (2026-12-28)
+
+### Fixed
+
+- Closing Companion's window on Windows or Linux keeps it running in the tray. It used to quit without a word, so boss pulls stopped uploading until you next signed in to your computer.
+
 ## v0.17.1 (2026-12-27)
 
 ### Fixed
