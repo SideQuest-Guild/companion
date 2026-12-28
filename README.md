@@ -127,7 +127,7 @@ boss pulls for review** in Settings → Sync (on by default). Turn on **Notify w
 a desktop notification.
 
 **PUGs:** the site sorts raids by itself. If fewer than half the group is in the guild, the pull goes to your own
-**My PUGs** list. If it guesses wrong, open [Pull reviews](https://sidequest-guild.com/pulls/) and move the night.
+**My PUGs** list. It still posts to the guild's Discord. If it guesses wrong, open [Pull reviews](https://sidequest-guild.com/pulls/) and move the night.
 
 **PUG mode:** off by default, to mark a run as a PUG whoever is in it. Turn on **PUG mode** in Settings → Sync
 before a pickup pull and back off afterward: every pull that *starts* while it's on is tagged as a pickup run, so

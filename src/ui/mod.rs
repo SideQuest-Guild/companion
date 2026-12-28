@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use gpui_kit::assets::{Assets as ComponentAssets, icon_assets};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, AssetSource, Bounds, Result as GpuiResult, SharedString,
-    Size, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, AssetSource, Bounds, QuitMode, Result as GpuiResult,
+    SharedString, Size, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use rust_embed::RustEmbed;
 
@@ -128,7 +128,10 @@ pub fn run(options: RunOptions) {
         demo_cycle,
         window_size_override,
     } = options;
-    gpui_kit::application().with_assets(AppAssets).run(move |cx| {
+    // GPUI's default on Windows and Linux ends the app with its last window, tray and pull uploads included.
+    // `quit` decides instead, from the "close to tray" setting.
+    let app = gpui_kit::application().with_assets(AppAssets).with_quit_mode(QuitMode::Explicit);
+    app.run(move |cx| {
         gpui_kit::init(cx);
         theme::install(cx);
         cx.set_app_identity("com.sidequest-guild.companion", "SideQuest Companion");
