@@ -584,7 +584,7 @@ impl SettingsPage {
                 ))
                 .child(labeled_switch(
                     "upload-pulls",
-                    "Upload boss pulls with casts, gear and talents for review",
+                    "Upload boss pulls with casts, gear, talents and buffs for review",
                     self.draft.upload_pulls,
                     cx.listener(|this, v, _, cx| {
                         this.draft.upload_pulls = *v;

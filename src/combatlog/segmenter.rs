@@ -7,12 +7,13 @@
 //! after) never close or extend anything by themselves: their own line's timestamp is not "the latest event
 //! stamp seen", so an encounter stays one segment across a reload (see `docs/combat-log-format.md`).
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDateTime};
 
 use super::summary::PullBuilder;
-use super::types::{Event, EventKind, PullSummary};
+use super::types::{self, Event, EventKind, PullSummary};
 
 /// Log-time gap between consecutive events, with no `ENCOUNTER_END` seen, that abandons an open pull.
 const SILENCE: chrono::Duration = chrono::Duration::seconds(30);
@@ -29,6 +30,9 @@ const WATCHDOG_WALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// `END` was seen, close it rather than waiting indefinitely for another line that may never come. Slightly
 /// above [`END_TAIL`] to give poll-interval slack.
 const TAIL_WALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The longest flask. A buff older than this that never came off did so out of the log's range.
+const BUFF_MAX_AGE: chrono::Duration = chrono::Duration::hours(2);
 
 struct OpenEncounter {
     builder: PullBuilder,
@@ -52,6 +56,8 @@ pub struct Segmenter {
     /// `PullBuilder` the instant it opens, then left alone for that pull's lifetime even if this flips
     /// mid-fight (e.g. the user toggles PUG mode in settings while a pull is already running).
     pug: bool,
+    /// Buffs up on each group member right now, by GUID then spell id, with when they were last applied.
+    buffs: HashMap<String, HashMap<u32, NaiveDateTime>>,
 }
 
 impl Segmenter {
@@ -66,6 +72,7 @@ impl Segmenter {
             last_event_ts: None,
             last_wall: Instant::now(),
             pug: false,
+            buffs: HashMap::new(),
         }
     }
 
@@ -138,6 +145,7 @@ impl Segmenter {
                 );
                 builder.set_build(self.build.clone());
                 builder.set_pug(self.pug);
+                builder.set_buffs_before(self.buffs_at(event.ts));
                 self.open = Some(OpenEncounter {
                     builder,
                     started_at_log: event.ts,
@@ -146,6 +154,30 @@ impl Segmenter {
                     fight_time_ms: None,
                 });
                 return closed; // nothing to feed a brand new encounter with this same event
+            }
+            EventKind::AuraApplied { base, spell, aura_type, .. }
+            | EventKind::AuraRefresh { base, spell, aura_type }
+                if aura_type == "BUFF"
+                    && types::is_group(base.dst_flags)
+                    && types::is_player_type(base.dst_flags) =>
+            {
+                if let (Some(guid), Ok(id)) = (&base.dst_guid, u32::try_from(spell.id)) {
+                    if let Some(buffs) = self.buffs.get_mut(guid) {
+                        buffs.insert(id, event.ts);
+                    } else {
+                        self.buffs.insert(guid.clone(), HashMap::from([(id, event.ts)]));
+                    }
+                }
+            }
+            EventKind::AuraRemoved { base, spell, aura_type, dose: false }
+                if aura_type == "BUFF" =>
+            {
+                if let Some(buffs) =
+                    base.dst_guid.as_ref().and_then(|guid| self.buffs.get_mut(guid))
+                    && let Ok(id) = u32::try_from(spell.id)
+                {
+                    buffs.remove(&id);
+                }
             }
             _ => {}
         }
@@ -174,6 +206,13 @@ impl Segmenter {
         }
 
         closed
+    }
+
+    fn buffs_at(&self, ts: NaiveDateTime) -> HashMap<String, Vec<u32>> {
+        let up = |buffs: &HashMap<u32, NaiveDateTime>| {
+            buffs.iter().filter(|(_, at)| ts - **at < BUFF_MAX_AGE).map(|(id, _)| *id).collect()
+        };
+        self.buffs.iter().map(|(guid, buffs)| (guid.clone(), up(buffs))).collect()
     }
 
     /// Call periodically (e.g. every tailer poll) even with no new lines, so (a) a pull whose `END` already
@@ -278,6 +317,47 @@ mod tests {
         let closed2 = seg.feed(tail("11/16/2026 23:01:12.5000"));
         assert_eq!(closed2.len(), 1);
         assert_eq!(closed2[0].pug, Some(true));
+    }
+
+    #[test]
+    fn a_pull_carries_the_games_buff_list_plus_the_ones_it_left_out() {
+        let aura = |ts: &str, event: &str, id: u32, kind: &str| {
+            ev(&format!(
+                r#"{ts}  {event},Player-1,"Azife-Tuil-Normal-US",0x512,0x80000000,Player-1,"Azife-Tuil-Normal-US",0x512,0x80000000,{id},"Buff",0x1,{kind}"#
+            ))
+        };
+        let info = |guid: &str, buffs: &str| {
+            ev(&format!(
+                "11/16/2026 23:00:00.0010  COMBATANT_INFO,{guid},1,330,1482,[(1,1,1)],(0,0,0,0),[(5404,23,(),(),())]{buffs}"
+            ))
+        };
+        let cast = |guid: &str| {
+            ev(&format!(
+                r#"11/16/2026 23:00:06.0000  SPELL_CAST_SUCCESS,{guid},"Someone-Else-Normal-US",0x512,0x80000000,0000000000000000,nil,0x80000000,0x80000000,1,"Hit",0x1"#
+            ))
+        };
+        let mut seg = Segmenter::new("0.9.0", "WoWCombatLog-test.txt");
+        for event in [
+            aura("11/16/2026 20:30:00.0000", "SPELL_AURA_APPLIED", 11, "BUFF"), // ran out unseen
+            aura("11/16/2026 22:50:00.0000", "SPELL_AURA_APPLIED", 1293742, "BUFF"),
+            aura("11/16/2026 22:51:00.0000", "SPELL_AURA_APPLIED", 12, "BUFF"),
+            aura("11/16/2026 22:52:00.0000", "SPELL_AURA_REMOVED", 12, "BUFF"),
+            aura("11/16/2026 22:53:00.0000", "SPELL_AURA_APPLIED", 13, "DEBUFF"),
+            start("Boss", "11/16/2026 23:00:00.0000"),
+            info("Player-1", ",[Player-1,17538,1,Player-2,1249519,1],1,0,0,0"),
+            info("Player-2", ""),
+            aura("11/16/2026 23:00:05.0000", "SPELL_AURA_APPLIED", 14, "BUFF"), // drunk mid-fight
+            cast("Player-1"),
+            cast("Player-2"),
+            end("Boss", "11/16/2026 23:00:10.0000", true, 10000),
+        ] {
+            assert!(seg.feed(event).is_empty());
+        }
+        let pull = seg.feed(tail("11/16/2026 23:00:12.5000")).remove(0);
+        let buffs =
+            |guid: &str| pull.units.iter().find(|u| u.guid == guid).and_then(|u| u.buffs.clone());
+        assert_eq!(buffs("Player-1"), Some(vec![17538, 1249519, 1293742]));
+        assert_eq!(buffs("Player-2"), None, "no list is not an empty list");
     }
 
     #[test]

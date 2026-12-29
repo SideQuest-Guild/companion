@@ -261,6 +261,7 @@ fn parse_combatant_info(ts: NaiveDateTime, tokens: &[String]) -> LineResult {
                 ilvl: None,
                 talents: Vec::new(),
                 gear: Vec::new(),
+                buffs: None,
             },
         });
     };
@@ -271,10 +272,21 @@ fn parse_combatant_info(ts: NaiveDateTime, tokens: &[String]) -> LineResult {
     let talents = parse_talents(&tokens[talents_idx]);
     let gear_idx = talents_idx + 2; // talents, (0,0,0,0), gear
     let (ilvl, gear) = tokens.get(gear_idx).map(|t| parse_gear(t)).unwrap_or((None, Vec::new()));
+    let buffs = tokens.get(gear_idx + 1).filter(|t| starts_nested(t)).map(|t| parse_buffs(t));
     LineResult::Event(Event {
         ts,
-        kind: EventKind::CombatantInfo { guid, spec, ilvl, talents, gear },
+        kind: EventKind::CombatantInfo { guid, spec, ilvl, talents, gear, buffs },
     })
+}
+
+/// `[casterGUID,spellId,stacks, ...]`, one flat list.
+fn parse_buffs(tok: &str) -> Vec<u32> {
+    tokenize(strip_outer(tok))
+        .iter()
+        .skip(1)
+        .step_by(3)
+        .filter_map(|t| int_field(t).and_then(|id| u32::try_from(id).ok()).filter(|&id| id > 0))
+        .collect()
 }
 
 /// Max `units[].talents` rows per the contract (`sidequest_common.schemas.pulls`): generous for every real
@@ -764,7 +776,7 @@ mod tests {
         let line = "11/16/2026 23:42:58.2231  COMBATANT_INFO,Player-1000-00000002,0,57,78,92,58,73,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,792,1484,[(104944,129604,1),(104938,129598,5),(104946,129606,2),(104948,129608,2),(104941,129601,2),(104940,129600,3)],(0,0,0,0),[(0,0,(),(),()),(0,0,(),(),()),(5404,23,(),(),()),(0,0,(),(),()),(5317,25,(8481,0,0),(),()),(5355,28,(),(),()),(6480,20,(8481,0,0),(),()),(252425,15,(15,0,0),(),()),(15453,18,(),(),()),(4253,27,(8481,0,0),(),()),(5351,20,(),(),()),(11993,22,(),(12730),()),(0,0,(),(),()),(0,0,(),(),()),(2316,22,(),(),()),(6505,24,(),(),()),(0,0,(),(),()),(263411,16,(),(),()),(0,0,(),(),())],[Creature-0-6843-1-41218-10719-00007B7A52,16609,1,Player-1000-00000002,1304594,1],1,0,0,0";
         match parse_line(line) {
             LineResult::Event(Event {
-                kind: EventKind::CombatantInfo { guid, spec, ilvl, talents, gear },
+                kind: EventKind::CombatantInfo { guid, spec, ilvl, talents, gear, buffs },
                 ..
             }) => {
                 assert_eq!(guid, "Player-1000-00000002");
@@ -792,6 +804,11 @@ mod tests {
                 assert_eq!(gear[1], (5, 5317, 8481), "slot 5 (chest), enchant 8481");
                 assert_eq!(gear[7], (11, 5351, 0), "slot 11 (finger1), no enchant");
                 assert!(gear.iter().all(|&(slot, item, _)| (1..=19).contains(&slot) && item > 0));
+                assert_eq!(
+                    buffs.expect("buffs")[0],
+                    16609,
+                    "the caster and the stacks are skipped"
+                );
             }
             other => panic!("expected combatant info, got {other:?}"),
         }
@@ -804,7 +821,7 @@ mod tests {
         let line = "11/16/2026 23:42:58.2231  COMBATANT_INFO,Player-1000-00000002,0,57,78";
         match parse_line(line) {
             LineResult::Event(Event {
-                kind: EventKind::CombatantInfo { guid, spec, ilvl, talents, gear },
+                kind: EventKind::CombatantInfo { guid, spec, ilvl, talents, gear, buffs },
                 ..
             }) => {
                 assert_eq!(guid, "Player-1000-00000002");
@@ -812,6 +829,7 @@ mod tests {
                 assert_eq!(ilvl, None);
                 assert!(talents.is_empty());
                 assert!(gear.is_empty());
+                assert_eq!(buffs, None);
             }
             other => panic!("expected combatant info, got {other:?}"),
         }

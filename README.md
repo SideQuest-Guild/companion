@@ -117,8 +117,8 @@ The in-game recap includes the last successful cast of each spell per player. Pl
 at login or `/reload` to recover missed raid cooldowns without restarting them from the time you reload.
 
 **What's uploaded:** only a summary built from the fight between `ENCOUNTER_START` and `ENCOUNTER_END` --
-positions, health, deaths, damage taken, debuffs, enemy casts, interrupts and dispels -- never the raw combat log
-file, and never anything from outside a boss pull (trash, downtime between pulls, or your General chat). The
+positions, health, deaths, damage taken, debuffs, enemy casts, interrupts, dispels and the buffs each player had on
+as the fight started (flask, elixirs, food, class buffs) -- never the raw combat log file, and never anything from outside a boss pull (trash, downtime between pulls, or your General chat). The
 summary also keeps the hardest individual hits taken by players across the whole pull (up to 4096 total, not
 per survivor, oldest first) so the review timeline can show exactly what landed and when, not just per-spell
 totals, and the exact start and end of each hostile debuff on a player (up to 4096, application order) so the

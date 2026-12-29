@@ -120,6 +120,8 @@ pub enum EventKind {
         /// `(slot, itemId, enchantId)` triples for nonzero gear slots (`slot` 1..=19, the WoW inventory
         /// slot); empty on an older log shape with no gear list.
         gear: Vec<GearRow>,
+        /// Spell ids of the buffs up as the fight started. `None` on an older log shape with no buff list.
+        buffs: Option<Vec<u32>>,
     },
     UnitDied {
         base: Base,
@@ -318,6 +320,9 @@ pub struct Unit {
     /// carried no gear list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gear: Option<Vec<GearRow>>,
+    /// Spell ids of the buffs up as the fight started, player units only, lowest first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffs: Option<Vec<u32>>,
 }
 
 /// One entry in `units[].talents`: `(nodeId, entryId, rank)` from `COMBATANT_INFO`'s talent list.

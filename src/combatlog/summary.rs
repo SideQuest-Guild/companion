@@ -32,6 +32,8 @@ const DEBUFF_WINDOW_CAP: usize = 4096;
 /// Retention cap for `player_casts` per the contract: beyond this, `player_casts_truncated` is set instead
 /// of growing the row further.
 const PLAYER_CAST_CAP: usize = 16_384;
+/// The most `units[].buffs` the site takes.
+const BUFF_CAP: usize = 128;
 const TIMELINE_STEP_MS: u64 = 1000;
 /// Two hours of `timeline` steps, the most the site takes. Anything later is left off the graph.
 const TIMELINE_CAP: usize = 7200;
@@ -50,6 +52,7 @@ struct UnitAccum {
     ilvl: Option<f64>,
     talents: Option<Vec<TalentRow>>,
     gear: Option<Vec<GearRow>>,
+    buffs: Option<Vec<u32>>,
     npc_id: Option<u64>,
     last_pos: Option<(f64, f64)>,
     last_hp_pct: Option<f64>,
@@ -156,6 +159,9 @@ pub struct PullBuilder {
     /// `finish`'s `PullSummary.pug`. `false` (the default) means an ordinary guild pull.
     pug: bool,
 
+    /// Buffs seen going up on group members before the pull and not coming off, by player GUID.
+    buffs_before: HashMap<String, Vec<u32>>,
+
     /// Group totals per [`TIMELINE_STEP_MS`]: damage done, healing done, damage taken.
     timeline: Vec<[u64; 3]>,
 
@@ -222,6 +228,7 @@ impl PullBuilder {
             player_casts: Vec::new(),
             player_casts_truncated: false,
             pug: false,
+            buffs_before: HashMap::new(),
             timeline: Vec::new(),
             events_parsed: 0,
         }
@@ -231,6 +238,11 @@ impl PullBuilder {
     /// event is fed: scope is fixed for the lifetime of the open encounter, per the pull-review contract.
     pub fn set_pug(&mut self, pug: bool) {
         self.pug = pug;
+    }
+
+    /// The game's own pull-start list leaves some elixirs and flasks out, so [`Self::finish`] adds these to it.
+    pub fn set_buffs_before(&mut self, buffs: HashMap<String, Vec<u32>>) {
+        self.buffs_before = buffs;
     }
 
     pub fn set_build(&mut self, build: Option<String>) {
@@ -336,7 +348,7 @@ impl PullBuilder {
         match &event.kind {
             EventKind::Header { build, .. } => self.set_build(build.clone()),
             EventKind::ZoneChange { zone_name, .. } => self.set_zone_if_unset(zone_name.clone()),
-            EventKind::CombatantInfo { guid, spec, ilvl, talents, gear } => {
+            EventKind::CombatantInfo { guid, spec, ilvl, talents, gear, buffs } => {
                 let idx = self.register(guid, None, 0);
                 let unit = &mut self.units[idx];
                 if spec.is_some() {
@@ -350,6 +362,9 @@ impl PullBuilder {
                 }
                 if !gear.is_empty() {
                     unit.gear = Some(gear.clone());
+                }
+                if buffs.is_some() {
+                    unit.buffs = buffs.clone();
                 }
             }
             EventKind::UnitDied { base } => self.on_unit_died(base, t_ms),
@@ -1170,6 +1185,16 @@ impl PullBuilder {
         keep
     }
 
+    /// `None` without the game's own list: a few tracked buffs alone would read as a missing flask.
+    fn buffs_at_start(&self, unit: &UnitAccum) -> Option<Vec<u32>> {
+        let mut buffs = unit.buffs.clone()?;
+        buffs.extend(self.buffs_before.get(&unit.guid).into_iter().flatten());
+        buffs.sort_unstable();
+        buffs.dedup();
+        buffs.truncate(BUFF_CAP);
+        Some(buffs)
+    }
+
     fn build_unit_json(
         &self,
         old_idx: usize,
@@ -1202,6 +1227,7 @@ impl PullBuilder {
             npc_id: if matches!(kind, UnitKind::Boss | UnitKind::Npc) { u.npc_id } else { None },
             talents: if kind == UnitKind::Player { u.talents.clone() } else { None },
             gear: if kind == UnitKind::Player { u.gear.clone() } else { None },
+            buffs: if kind == UnitKind::Player { self.buffs_at_start(u) } else { None },
         }
     }
 }
@@ -1972,5 +1998,6 @@ mod player_cast_tests {
         .unwrap();
         assert!(unit.talents.is_none());
         assert!(unit.gear.is_none());
+        assert!(unit.buffs.is_none());
     }
 }
