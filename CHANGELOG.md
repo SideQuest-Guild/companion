@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.18.0 (2026-12-29)
+
+### New
+
+- Pull reviews show who came without a flask, an elixir, food or a class buff. Companion now sends the buffs everyone had on as the fight started. To add them to a raid you already uploaded, run Companion with `--upload-log` and that night's combat log.
+
 ## v0.17.2 (2026-12-28)
 
 ### Fixed
