@@ -526,11 +526,14 @@ impl PullBuilder {
             );
         }
 
-        if let Some(src) = src_idx {
-            self.units[src].damage_done += amount;
-        }
         let from_group = src_idx.is_some_and(|i| types::is_group(self.units[i].flags));
         let to_group = dst_idx.is_some_and(|i| types::is_group(self.units[i].flags));
+        // Hitting a charmed raider, or being the charmed one, isn't damage worth crediting.
+        if let Some(src) = src_idx
+            && !(from_group && to_group)
+        {
+            self.units[src].damage_done += amount;
+        }
         if from_group && !to_group {
             self.add_to_timeline(Series::DamageDone, amount, t_ms);
         } else if to_group && !from_group {
@@ -1146,7 +1149,10 @@ impl PullBuilder {
                     .as_ref()
                     .and_then(|g| self.index_of.get(g))
                     .is_some_and(|&i| types::is_group(self.units[i].flags));
-                if group_owned && !types::is_player_type(u.flags) {
+                // A charmed player carries a hostile pet's flags until it ends; the GUID never changes.
+                if types::is_group(u.flags) && u.guid.starts_with("Player-") {
+                    UnitKind::Player
+                } else if group_owned && !types::is_player_type(u.flags) {
                     UnitKind::Pet
                 } else if types::is_group(u.flags) {
                     if types::is_pet_or_guardian(u.flags) {
@@ -1351,6 +1357,27 @@ mod damage_hits_tests {
                 damage_taken: vec![0, 0, 30],
             })
         );
+    }
+
+    #[test]
+    fn a_charmed_player_is_still_a_player_and_friendly_fire_is_not_damage_done() {
+        // As the game logs it: an outsider's hostile pet, controlled by an NPC.
+        const CHARMED: u32 = flags::OUTSIDER | flags::HOSTILE | flags::TYPE_PET | 0x200;
+        const BOSS_FLAGS: u32 = flags::HOSTILE | flags::TYPE_NPC;
+        let mut b = builder();
+        b.on_event(&hit_on("Creature-1", "Boss", BOSS_FLAGS, Some("Player-1"), 5, 100, 100));
+        b.on_event(&hit_on("Player-1", "Ada-One-Normal-US", PLAYER_FLAGS, None, 5, 1, 200));
+        b.on_event(&hit_on("Creature-1", "Boss", BOSS_FLAGS, Some("Player-2"), 5, 70, 300));
+        b.on_event(&hit_on("Player-1", "Ada-One-Normal-US", CHARMED, Some("Player-2"), 5, 30, 400));
+        let summary = finish(b);
+        let ada = summary.units.iter().position(|u| u.guid == "Player-1").unwrap();
+        assert_eq!(summary.units[ada].kind, UnitKind::Player);
+        assert_eq!(summary.units[ada].name, "Ada");
+        assert_eq!(summary.units[ada].surname.as_deref(), Some("One"));
+        let done = |guid: &str| {
+            summary.totals.iter().find(|t| summary.units[t.unit].guid == guid).unwrap().damage_done
+        };
+        assert_eq!((done("Player-1"), done("Player-2")), (100, 70));
     }
 
     #[test]
