@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.18.1 (2026-12-30)
+
+### Fixed
+
+- Raiders a boss charmed keep their name, class and gear in pull reviews. Companion used to send them as pets, so the site showed their damage as "Unowned summons".
+- Hitting a charmed raider no longer counts as damage done, so DPS can be a little lower on those fights.
+
 ## v0.18.0 (2026-12-29)
 
 ### New
